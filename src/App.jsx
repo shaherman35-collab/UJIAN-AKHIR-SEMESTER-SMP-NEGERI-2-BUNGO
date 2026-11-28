@@ -1039,6 +1039,7 @@ const css = `
   .sidebar-bottom button { display: flex; align-items: center; gap: 10px; }
 
   /* ── Skeleton memuat ── */
+  .kode-rahasia { -webkit-text-security: disc; }
   .skel { background: linear-gradient(90deg,#e8edf5 25%,#f4f7fb 37%,#e8edf5 63%); background-size: 400% 100%; animation: skel 1.4s ease infinite; border-radius: 8px; }
   @keyframes skel { 0% { background-position: 100% 50%; } 100% { background-position: 0 50%; } }
   @keyframes toastIn { from { transform: translateY(-10px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
@@ -1900,7 +1901,7 @@ function LoginScreen({ onGuruLogin, onStudentJoin }) {
                 <>
                   <div style={{marginBottom:"12px"}}>
                     <label style={fldLabel}>Nama Lengkap</label>
-                    <input style={fldInput(false)} placeholder="Nama lengkap Anda" value={form.nama} onChange={e => setForm(p => ({...p, nama: e.target.value}))} />
+                    <input style={fldInput(false)} name="nama-peserta" autoComplete="off" autoCorrect="off" data-lpignore="true" placeholder="Nama lengkap Anda" value={form.nama} onChange={e => setForm(p => ({...p, nama: e.target.value}))} />
                   </div>
                   <div style={{marginBottom:"12px"}}>
                     <label style={fldLabel}>Kelas</label>
@@ -1915,7 +1916,7 @@ function LoginScreen({ onGuruLogin, onStudentJoin }) {
                   </div>
                   <div style={{marginBottom:"14px"}}>
                     <label style={fldLabel}>Kode Ujian</label>
-                    <input style={{...fldInput(false), letterSpacing:"3px", fontWeight:700}} placeholder="Kode dari guru" value={form.examKey} onChange={e => setForm(p => ({...p, examKey: e.target.value.toUpperCase()}))} />
+                    <input style={{...fldInput(false), letterSpacing:"3px", fontWeight:700}} name="kode-ujian-peserta" autoComplete="off" autoCapitalize="characters" data-lpignore="true" placeholder="Kode dari guru" value={form.examKey} onChange={e => setForm(p => ({...p, examKey: e.target.value.toUpperCase()}))} />
                   </div>
                   <button
                     onClick={handleSiswa} disabled={loading}
@@ -4915,6 +4916,9 @@ function StudentExam({ data, onFinish }) {
   const ABAIKAN_MS = 2500;   // layar gelap/keluar < 2,5 detik = gangguan sistem singkat, hanya dicatat
   const BLUR_MS = 1500;      // jendela kehilangan fokus > 1,5 detik = pelanggaran
   const SPLIT_RATIO = 0.7;   // area jendela < 70% area layar (HP/tablet) = layar terbelah / jendela mengambang
+  const LUNAK_MAKS = 2;      // kehilangan fokus singkat (notifikasi/pop-up): kejadian ke-1 = PERINGATAN, ke-2 = terkunci
+  const BLUR_LAMA_MS = 8000; // kehilangan fokus > 8 detik = langsung terkunci (bukan sekadar pop-up)
+  const lunakRef = useRef(0);
   const pelanggaranAktifRef = useRef(false);   // cegah 1 kejadian terhitung berkali-kali
   useEffect(() => {
     if (!locked && !showWarning) pelanggaranAktifRef.current = false;
@@ -5038,22 +5042,41 @@ function StudentExam({ data, onFinish }) {
   // Fokus yang pindah ke iframe Google Form dianggap normal.
   useEffect(() => {
     if (submitting) return;
-    let t = null;
-    const onBlur = () => {
-      clearTimeout(t);
-      t = setTimeout(() => {
-        if (document.hidden) return;                       // ditangani deteksi 1
-        const ae = document.activeElement;
-        if (ae && ae.tagName === "IFRAME") return;         // fokus di Google Form = normal
-        if (document.hasFocus()) return;
-        catatPelanggaran("jendela_kehilangan_fokus", "Layar ujian kehilangan fokus (membuka aplikasi/jendela lain, layar terbelah, atau panel notifikasi).");
-      }, BLUR_MS);
+    let t1 = null, t2 = null;
+    const masihKehilanganFokus = () => {
+      if (document.hidden) return false;                  // ditangani deteksi 1
+      const ae = document.activeElement;
+      if (ae && ae.tagName === "IFRAME") return false;    // fokus di Google Form = normal
+      return !document.hasFocus();
     };
-    const onFocus = () => clearTimeout(t);
+    const onBlur = () => {
+      clearTimeout(t1); clearTimeout(t2);
+      // Tingkat 1 (lunak): fokus hilang 1,5 detik -> pop-up/notifikasi sistem. Peringatan dulu, kunci pada kejadian ke-2.
+      t1 = setTimeout(() => {
+        if (!masihKehilanganFokus() || pelanggaranAktifRef.current) return;
+        lunakRef.current += 1;
+        if (lunakRef.current >= LUNAK_MAKS) {
+          catatPelanggaran("jendela_kehilangan_fokus", `Layar ujian kehilangan fokus ${lunakRef.current}x (membuka aplikasi/jendela lain atau panel notifikasi).`);
+          return;
+        }
+        riwayatPelanggaranRef.current = [
+          ...riwayatPelanggaranRef.current,
+          { waktu: new Date().toISOString(), level: "warning", jenis: "fokus_hilang_singkat" },
+        ];
+        setWarningMsg("Layar ujian sempat kehilangan fokus (mungkin pop-up atau notifikasi dari HP). Ini PERINGATAN. Jika terulang, ujian akan DIKUNCI. Matikan notifikasi dan jangan buka aplikasi lain.");
+        setShowWarning(true);
+      }, BLUR_MS);
+      // Tingkat 2 (keras): fokus hilang > 8 detik -> bukan pop-up singkat, langsung terkunci.
+      t2 = setTimeout(() => {
+        if (!masihKehilanganFokus()) return;
+        catatPelanggaran("jendela_tidak_fokus_lama", "Layar ujian tidak aktif lebih dari 8 detik (membuka aplikasi/jendela lain).");
+      }, BLUR_LAMA_MS);
+    };
+    const onFocus = () => { clearTimeout(t1); clearTimeout(t2); };
     window.addEventListener("blur", onBlur);
     window.addEventListener("focus", onFocus);
     return () => {
-      clearTimeout(t);
+      clearTimeout(t1); clearTimeout(t2);
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("focus", onFocus);
     };
@@ -5394,7 +5417,7 @@ function StudentExam({ data, onFinish }) {
                     🔒 Hubungi pengawas/admin untuk memasukkan kode kunci.
                   </div>
                   <input
-                    type="password"
+                    type="text" name="kode-kunci-pengawas" className="kode-rahasia" data-lpignore="true" data-1p-ignore="true" autoCapitalize="none" autoCorrect="off" spellCheck={false}
                     value={unlockInput}
                     onChange={e => { setUnlockInput(e.target.value); setUnlockError(""); }}
                     placeholder="Masukkan kode kunci pengawas"
@@ -5526,7 +5549,7 @@ function StudentExam({ data, onFinish }) {
                   🔒 Hubungi pengawas/admin untuk memasukkan kode kunci.
                 </div>
                 <input
-                  type="password"
+                  type="text" name="kode-kunci-pengawas" className="kode-rahasia" data-lpignore="true" data-1p-ignore="true" autoCapitalize="none" autoCorrect="off" spellCheck={false}
                   value={unlockInput}
                   onChange={e => { setUnlockInput(e.target.value); setUnlockError(""); }}
                   placeholder="Masukkan kode kunci pengawas"
