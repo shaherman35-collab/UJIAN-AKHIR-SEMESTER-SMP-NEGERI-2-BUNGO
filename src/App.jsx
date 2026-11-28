@@ -390,6 +390,13 @@ async function supabase(path, options = {}) {
 // Nama bucket: "gambar-soal" (harus dibuat dulu di Supabase, lihat panduan)
 // ============================================================
 const STORAGE_BUCKET = "gambar-soal";
+// Jalankan di Supabase > SQL Editor bila upload gambar gagal / gambar tidak tampil di layar siswa
+const SQL_BUCKET_GAMBAR = `insert into storage.buckets (id, name, public) values ('gambar-soal', 'gambar-soal', true)
+on conflict (id) do update set public = true;
+drop policy if exists "anon upload gambar soal" on storage.objects;
+drop policy if exists "anon baca gambar soal" on storage.objects;
+create policy "anon upload gambar soal" on storage.objects for insert to anon with check (bucket_id = 'gambar-soal');
+create policy "anon baca gambar soal" on storage.objects for select to anon using (bucket_id = 'gambar-soal');`;
 
 async function uploadGambar(file, onProgress) {
   if (!file) throw new Error("Tidak ada file dipilih");
@@ -3520,9 +3527,10 @@ function SoalPage({ ujianList, onRefresh }) {
       }
       await onRefresh();
       setPreviewSoal([]);
-      setUploadStatus(`🎉 ${berhasil} soal berhasil diimport!`);
+      const nGambar = previewSoal.filter(x => x.gambar_data).length;
+      setUploadStatus(`🎉 ${berhasil} soal berhasil diimport!` + (nGambar ? (gambarGagal ? ` ⚠️ ${nGambar} soal bergambar, tetapi gambar GAGAL diupload.` : ` 🖼️ ${nGambar} soal bergambar tersimpan.`) : ""));
       if (!bobotTersimpan) notify(pesanKolomBobot());
-      if (gambarGagal) notify(`Soal tersimpan, tetapi gambar gagal diupload: ${gambarPesan}. Tambahkan gambar lewat Input Manual (Edit soal).`);
+      if (gambarGagal) notify(`Soal tersimpan, tetapi GAMBAR GAGAL diupload: ${gambarPesan}\n\nJalankan di Supabase > SQL Editor:\n\n${SQL_BUCKET_GAMBAR}\n\nLalu hapus soal ini dan upload ulang file Word-nya (atau tambahkan gambar lewat Input Manual > Edit soal).`);
     } catch(e) {
       setUploadStatus(`❌ Gagal import soal ke-${berhasil+1}: ${e.message}`);
     }
@@ -3878,6 +3886,7 @@ function SoalPage({ ujianList, onRefresh }) {
                       <div style={{fontWeight:"600", marginBottom:"6px"}}>Soal {i+1}: {s.pertanyaan}</div>
                       <div style={{display:"flex", gap:"6px", flexWrap:"wrap"}}>
                         {s.gambar_data && <span style={{padding:"2px 10px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontSize:"12px", fontWeight:700}}>🖼️ Ada gambar</span>}
+                        {s.gambar_data && <img src={s.gambar_data} alt="" style={{height:"44px", borderRadius:"6px", border:"1px solid var(--border)"}} />}
                         {isIsian(s) && <span style={{padding:"2px 10px", borderRadius:"99px", background:"var(--green3)", color:"var(--green2)", fontSize:"12px", fontWeight:700}}>✏️ Isian • Kunci: {daftarKunciIsian(s).join("  /  ")}</span>}
                         {s.opsi.map((o,j) => <span key={j} style={{padding:"2px 8px", borderRadius:"99px", background: kunciIdx(s).includes(j)?"var(--green3)":"var(--light)", color: kunciIdx(s).includes(j)?"var(--green2)":"var(--gray)", fontSize:"12px"}}>{HURUF[j]}. {o}</span>)}
                         {soalGanda(s) && <span style={{padding:"2px 8px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontSize:"12px", fontWeight:700}}>☑️ Pilihan Ganda Kompleks: {kunciHuruf(s)}</span>}
@@ -3948,6 +3957,7 @@ function SoalPage({ ujianList, onRefresh }) {
                       <div style={{fontWeight:"600", marginBottom:"6px"}}>Soal {i+1}: {s.pertanyaan}</div>
                       <div style={{display:"flex", gap:"6px", flexWrap:"wrap"}}>
                         {s.gambar_data && <span style={{padding:"2px 10px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontSize:"12px", fontWeight:700}}>🖼️ Ada gambar</span>}
+                        {s.gambar_data && <img src={s.gambar_data} alt="" style={{height:"44px", borderRadius:"6px", border:"1px solid var(--border)"}} />}
                         {isIsian(s) && <span style={{padding:"2px 10px", borderRadius:"99px", background:"var(--green3)", color:"var(--green2)", fontSize:"12px", fontWeight:700}}>✏️ Isian • Kunci: {daftarKunciIsian(s).join("  /  ")}</span>}
                         {s.opsi.map((o,j) => <span key={j} style={{padding:"2px 8px", borderRadius:"99px", background: kunciIdx(s).includes(j)?"var(--green3)":"var(--light)", color: kunciIdx(s).includes(j)?"var(--green2)":"var(--gray)", fontSize:"12px"}}>{HURUF[j]}. {o}</span>)}
                         {soalGanda(s) && <span style={{padding:"2px 8px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontSize:"12px", fontWeight:700}}>☑️ Pilihan Ganda Kompleks: {kunciHuruf(s)}</span>}
