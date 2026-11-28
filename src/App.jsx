@@ -5127,6 +5127,20 @@ function StudentExam({ data, onFinish }) {
     };
   }, [submitting]);
 
+  // ── Mode fokus ala exambro (batas web): tahan tombol Back, matikan pull-to-refresh & seleksi teks ──
+  useEffect(() => {
+    if (submitting) return;
+    const jebak = () => { try { history.pushState({ ujian: true }, "", location.href); } catch (e) {} };
+    jebak(); jebak();
+    const onPop = () => jebak();               // tombol/gestur Back hanya "mental", tetap di halaman ujian
+    window.addEventListener("popstate", onPop);
+    const st = document.createElement("style");
+    st.textContent = "html,body{overscroll-behavior:none!important;touch-action:pan-y;-webkit-touch-callout:none}" +
+      "body{-webkit-user-select:none;user-select:none}input,textarea{-webkit-user-select:text;user-select:text}";
+    document.head.appendChild(st);
+    return () => { window.removeEventListener("popstate", onPop); st.remove(); };
+  }, [submitting]);
+
   // ── Blokir klik kanan & shortcut ───────────────────────────
   useEffect(() => {
     const block = e => e.preventDefault();
