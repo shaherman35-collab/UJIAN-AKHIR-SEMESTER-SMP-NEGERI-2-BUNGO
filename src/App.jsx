@@ -3332,10 +3332,15 @@ function SoalPage({ ujianList, onRefresh }) {
             const doc = new DOMParser().parseFromString(res.value, "text/html");
             const rows = [];
             doc.querySelectorAll("table tr").forEach(tr => {
-              rows.push(Array.from(tr.querySelectorAll("th,td")).map(td => {
+              const baris = Array.from(tr.querySelectorAll("th,td")).map(td => {
                 const ps = Array.from(td.querySelectorAll("p")).map(p => p.textContent.trim()).filter(Boolean);
                 return ps.length ? ps.join(" ") : td.textContent.trim();
-              }));
+              });
+              // Gambar yang ditempel di sel tabel (mis. soal "Look at the picture") ikut dibawa
+              const img = tr.querySelector("img");
+              const src = img ? (img.getAttribute("src") || "") : "";
+              if (/^data:image\//.test(src)) baris.gambar = src;
+              rows.push(baris);
             });
             const dariTabel = rows.length ? parseRowsToSoal(rows) : [];
             if (dariTabel.length > 0 || dariTabel.dilewati > 0) {
@@ -3407,7 +3412,7 @@ function SoalPage({ ujianList, onRefresh }) {
       if (pertanyaan && opsi.every(o => !o) && kunciMentah) {
         hasil.push({
           id: Date.now() + i, pertanyaan, opsi: [], jawaban: 0, kunci_ganda: null,
-          tipe: "isian", kunci_isian: kunciMentah,
+          tipe: "isian", kunci_isian: kunciMentah, ...(row.gambar ? { gambar_data: row.gambar } : {}),
           bobot: parseBobot(col.bobot >= 0 ? row[col.bobot] : null) ?? 1,
         });
         continue;
@@ -3427,6 +3432,7 @@ function SoalPage({ ujianList, onRefresh }) {
         opsi: opsi.map(o => o || "-"),   // opsi kosong di tengah (jarang) diberi "-"
         jawaban,
         kunci_ganda: pk.idx.length > 1 ? pk.huruf : null,
+        ...(row.gambar ? { gambar_data: row.gambar } : {}),
         bobot: parseBobot(col.bobot >= 0 ? row[col.bobot] : null) ?? 1,   // koma -> titik, kosong = 1
       });
     }
@@ -3482,13 +3488,32 @@ function SoalPage({ ujianList, onRefresh }) {
     setImporting(true);
     let berhasil = 0;
     let bobotTersimpan = true;
+    let gambarGagal = 0, gambarPesan = "";
+    const cacheGambar = new Map();      // gambar yang sama dipakai banyak soal -> upload sekali
+    const urlGambar = async (dataUri) => {
+      if (cacheGambar.has(dataUri)) return cacheGambar.get(dataUri);
+      let url = null;
+      try {
+        if (useDemo) url = dataUri;
+        else {
+          const blob = await (await fetch(dataUri)).blob();
+          const ext = (blob.type.split("/")[1] || "png").replace("jpeg", "jpg");
+          url = await uploadGambar(new File([blob], `soal.${ext}`, { type: blob.type }));
+        }
+      } catch (e) { gambarGagal++; gambarPesan = e.message; }
+      cacheGambar.set(dataUri, url);
+      return url;
+    };
     try {
-      for (const s of previewSoal) {
+      for (const s0 of previewSoal) {
+        const gUrl = s0.gambar_data ? await urlGambar(s0.gambar_data) : null;
+        const { gambar_data: _gd, ...s } = s0;
+        if (gUrl) s.gambar = gUrl;
         if (useDemo) {
           const idx = DEMO_UJIAN.findIndex(u => String(u.id) === selectedUjian);
           if (idx > -1) DEMO_UJIAN[idx].soal = [...(DEMO_UJIAN[idx].soal||[]), s];
         } else {
-          const ok = await simpanSoalDb("soal", "POST", { ujian_id: Number(selectedUjian), pertanyaan: s.pertanyaan, opsi: s.opsi, jawaban: s.jawaban, kunci_ganda: s.kunci_ganda ?? null, bobot: s.bobot ?? 1, ...(isIsian(s) ? { tipe: "isian", kunci_isian: s.kunci_isian } : {}) });
+          const ok = await simpanSoalDb("soal", "POST", { ujian_id: Number(selectedUjian), pertanyaan: s.pertanyaan, opsi: s.opsi, jawaban: s.jawaban, kunci_ganda: s.kunci_ganda ?? null, bobot: s.bobot ?? 1, ...(s.gambar ? { gambar: s.gambar } : {}), ...(isIsian(s) ? { tipe: "isian", kunci_isian: s.kunci_isian } : {}) });
           if (!ok) bobotTersimpan = false;
         }
         berhasil++;
@@ -3497,6 +3522,7 @@ function SoalPage({ ujianList, onRefresh }) {
       setPreviewSoal([]);
       setUploadStatus(`🎉 ${berhasil} soal berhasil diimport!`);
       if (!bobotTersimpan) notify(pesanKolomBobot());
+      if (gambarGagal) notify(`Soal tersimpan, tetapi gambar gagal diupload: ${gambarPesan}. Tambahkan gambar lewat Input Manual (Edit soal).`);
     } catch(e) {
       setUploadStatus(`❌ Gagal import soal ke-${berhasil+1}: ${e.message}`);
     }
@@ -3851,6 +3877,7 @@ function SoalPage({ ujianList, onRefresh }) {
                     <div key={i} style={{border:"1px solid var(--border)", borderRadius:"var(--radius2)", padding:"12px", marginBottom:"8px", fontSize:"13px"}}>
                       <div style={{fontWeight:"600", marginBottom:"6px"}}>Soal {i+1}: {s.pertanyaan}</div>
                       <div style={{display:"flex", gap:"6px", flexWrap:"wrap"}}>
+                        {s.gambar_data && <span style={{padding:"2px 10px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontSize:"12px", fontWeight:700}}>🖼️ Ada gambar</span>}
                         {isIsian(s) && <span style={{padding:"2px 10px", borderRadius:"99px", background:"var(--green3)", color:"var(--green2)", fontSize:"12px", fontWeight:700}}>✏️ Isian • Kunci: {daftarKunciIsian(s).join("  /  ")}</span>}
                         {s.opsi.map((o,j) => <span key={j} style={{padding:"2px 8px", borderRadius:"99px", background: kunciIdx(s).includes(j)?"var(--green3)":"var(--light)", color: kunciIdx(s).includes(j)?"var(--green2)":"var(--gray)", fontSize:"12px"}}>{HURUF[j]}. {o}</span>)}
                         {soalGanda(s) && <span style={{padding:"2px 8px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontSize:"12px", fontWeight:700}}>☑️ Pilihan Ganda Kompleks: {kunciHuruf(s)}</span>}
@@ -3920,6 +3947,7 @@ function SoalPage({ ujianList, onRefresh }) {
                     <div key={i} style={{border:"1px solid var(--border)", borderRadius:"var(--radius2)", padding:"12px", marginBottom:"8px", fontSize:"13px"}}>
                       <div style={{fontWeight:"600", marginBottom:"6px"}}>Soal {i+1}: {s.pertanyaan}</div>
                       <div style={{display:"flex", gap:"6px", flexWrap:"wrap"}}>
+                        {s.gambar_data && <span style={{padding:"2px 10px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontSize:"12px", fontWeight:700}}>🖼️ Ada gambar</span>}
                         {isIsian(s) && <span style={{padding:"2px 10px", borderRadius:"99px", background:"var(--green3)", color:"var(--green2)", fontSize:"12px", fontWeight:700}}>✏️ Isian • Kunci: {daftarKunciIsian(s).join("  /  ")}</span>}
                         {s.opsi.map((o,j) => <span key={j} style={{padding:"2px 8px", borderRadius:"99px", background: kunciIdx(s).includes(j)?"var(--green3)":"var(--light)", color: kunciIdx(s).includes(j)?"var(--green2)":"var(--gray)", fontSize:"12px"}}>{HURUF[j]}. {o}</span>)}
                         {soalGanda(s) && <span style={{padding:"2px 8px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontSize:"12px", fontWeight:700}}>☑️ Pilihan Ganda Kompleks: {kunciHuruf(s)}</span>}
