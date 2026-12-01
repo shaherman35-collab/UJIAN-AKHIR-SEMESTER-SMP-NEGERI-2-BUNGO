@@ -368,23 +368,43 @@ const SUPABASE_URL = "https://wdmzabkbxtnywpbzjyvc.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_-2d_xQR8GdhKLRzkLFR1Zg_l1KnrDyK";
 
 async function supabase(path, options = {}) {
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-    headers: {
-      apikey: SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-      "Content-Type": "application/json",
-      Prefer: options.prefer || "return=representation",
-    },
-    ...options,
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    const e = new Error(err.message || "Supabase error");
-    e.status = res.status;
-    throw e;
+  // Permintaan BACA (GET) dicoba ulang otomatis (maks 4x, jeda bertambah + acak) bila jaringan putus,
+  // server sibuk (HTTP 429) atau error server (5xx). Ini penting saat ratusan siswa masuk bersamaan.
+  // Permintaan TULIS (POST/PATCH/DELETE) tidak diulang di sini agar tidak menggandakan data.
+  const method = String(options.method || "GET").toUpperCase();
+  const bisaUlang = method === "GET" && !options.signal;
+  const maks = bisaUlang ? 4 : 1;
+  const tunggu = (t) => new Promise(r => setTimeout(r, Math.min(1000 * Math.pow(2, t), 6000) + Math.random() * 1000));
+  for (let t = 0; t < maks; t++) {
+    let ctrl = null, to = null, res;
+    try {
+      const opt = { ...options };
+      if (bisaUlang) { ctrl = new AbortController(); to = setTimeout(() => ctrl.abort(), 20000); opt.signal = ctrl.signal; }
+      res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+          "Content-Type": "application/json",
+          Prefer: options.prefer || "return=representation",
+        },
+        ...opt,
+      });
+    } catch (e) {
+      clearTimeout(to);
+      if (t < maks - 1) { await tunggu(t); continue; }
+      throw e;
+    }
+    clearTimeout(to);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      const e = new Error(err.message || "Supabase error");
+      e.status = res.status;
+      if (bisaUlang && (res.status === 429 || res.status >= 500) && t < maks - 1) { await tunggu(t); continue; }
+      throw e;
+    }
+    const text = await res.text();
+    return text ? JSON.parse(text) : [];
   }
-  const text = await res.text();
-  return text ? JSON.parse(text) : [];
 }
 
 // ============================================================
@@ -540,6 +560,7 @@ const kirimHasil = {
   flushing: false,
   retryTimer: null,
   retryCount: 0,
+  lastError: "",
   listeners: new Set(),
 
   subscribe(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); },
@@ -548,14 +569,15 @@ const kirimHasil = {
   writeBox(arr) { try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(arr)); } catch {} },
   pending() { return this.readBox().length; },
 
-  enqueue(hasil, pesertaId) {
+  enqueue(hasil, pesertaId, otomatis = false) {
     const box = this.readBox();
     box.push({ uid: Date.now() + "_" + Math.random().toString(36).slice(2, 8), hasil, pesertaId: pesertaId || null });
     this.writeBox(box);
     this.retryCount = 0;
     this.setStatus("sending");
-    // Sebar waktu kirim 0-4 detik agar ratusan siswa yang selesai bersamaan tidak menghantam server di detik yang sama
-    setTimeout(() => this.flush(), Math.random() * 4000);
+    // Sebar waktu kirim agar ratusan siswa yang selesai bersamaan tidak menghantam server di detik yang sama.
+    // Waktu habis serentak (otomatis) disebar 25 detik, klik manual 8 detik. Nilai sudah aman di HP (kotak keluar).
+    setTimeout(() => this.flush(), Math.random() * (otomatis ? 25000 : 8000));
   },
 
   // Apakah hasil siswa ini SUDAH ada di server? (mencegah data ganda bila kiriman sebelumnya
@@ -599,6 +621,7 @@ const kirimHasil = {
             for (let t = 0; t < 4; t++) {
               try { await kirim(payload); break; }
               catch (e) {
+                if (e.status === 409) break;      // data yang sama sudah ada di server -> anggap berhasil
                 const m = String(e.message || "");
                 const kolom = ["mencurigakan", "pelanggaran", "ujian_id"].find(k => new RegExp("\\b" + k + "\\b", "i").test(m) && k in payload);
                 if (e.status >= 400 && e.status < 500 && kolom && kolom !== "ujian_id") { delete payload[kolom]; continue; }
@@ -608,17 +631,18 @@ const kirimHasil = {
           }
         } catch (e) {
           console.warn("Kirim hasil gagal, akan dicoba lagi:", e);
+          this.lastError = (e && e.message ? e.message : String(e)) + (e && e.status ? " [HTTP " + e.status + "]" : "");
           gagal = true;
           break;
         }
         // Tandai peserta_aktif = selesai (best-effort, tidak menghambat)
-        if (item.pesertaId) {
+        if (item.pesertaId) setTimeout(() => {
           supabase(`peserta_aktif?id=eq.${item.pesertaId}`, {
             method: "PATCH",
             body: JSON.stringify({ status: "selesai", pelanggaran: item.hasil.pelanggaran || 0 }),
             prefer: "return=minimal",
           }).catch(() => {});
-        }
+        }, Math.random() * 20000);
         box = this.readBox().filter(x => x.uid !== item.uid);
         this.writeBox(box);
       }
@@ -633,6 +657,7 @@ const kirimHasil = {
       this.retryTimer = setTimeout(() => this.flush(), delay);
     } else {
       this.retryCount = 0;
+      this.lastError = "";
       this.setStatus("done");
     }
   },
@@ -884,7 +909,7 @@ async function simpanKkm(map) {
 // PENTING: ganti username & password di bawah sebelum dipakai sungguhan!
 // Bisa menambah akun guru sebanyak yang dibutuhkan.
 const GURU_ACCOUNTS = [
-  { username: "admin", password: "admin123", nama: "Administrator" },
+  { username: "admin", password: "spenda123", nama: "Administrator" },
   { username: "guru1", password: "guru123", nama: "Guru Mapel" },
 ];
 
@@ -1403,7 +1428,7 @@ function CircularTimer({ timeLeft, totalTime, paused }) {
 // ============================================================
 
 const NOTIF_LAST_KEY = "cbt_notif_last_id";   // id pengumuman terakhir yang sudah ditampilkan
-const NOTIF_POLL_MS  = 8000;                  // cek pengumuman baru tiap 8 detik
+const NOTIF_POLL_MS  = 30000;                 // cek pengumuman baru tiap 30 detik (850 siswa x 8 dtk = ~106 permintaan/detik, terlalu berat)
 
 function useNotifikasi() {
   const [notifs, setNotifs] = useState([]);
@@ -1416,6 +1441,7 @@ function useNotifikasi() {
   useEffect(() => {
     let bc = null;
     let interval = null;
+    let firstPoll = null;
     let stop = false;
     try { lastIdRef.current = Number(localStorage.getItem(NOTIF_LAST_KEY)) || 0; } catch {}
 
@@ -1460,14 +1486,15 @@ function useNotifikasi() {
           })));
         } catch {}
       };
-      poll();
-      interval = setInterval(poll, NOTIF_POLL_MS);
+      firstPoll = setTimeout(poll, Math.random() * 6000);   // sebar: jangan semua siswa polling di detik yang sama
+      interval = setInterval(poll, NOTIF_POLL_MS + Math.random() * 5000);
     }
 
     return () => {
       stop = true;
       if (bc) bc.close();
       if (interval) clearInterval(interval);
+      if (firstPoll) clearTimeout(firstPoll);
     };
   }, []); // eslint-disable-line
 
@@ -1751,9 +1778,30 @@ function LoginScreen({ onGuruLogin, onStudentJoin }) {
       if (useDemo) {
         ujian = DEMO_UJIAN.find(u => u.key.toUpperCase() === form.examKey.toUpperCase() && u.aktif);
       } else {
-        const data = await supabase(`ujian?key=eq.${form.examKey.toUpperCase()}&aktif=eq.true`);
+        // Sebar beban: ratusan siswa menekan "Mulai Ujian" di detik yang sama
+        await new Promise(r => setTimeout(r, Math.random() * 5000));
+        const kunciUjian = encodeURIComponent(form.examKey.trim().toUpperCase());
+        let data, soalRaw;
+        try {
+          // 1 permintaan saja (ujian + soal) bila relasi tabel tersedia; kalau tidak, 2 permintaan
+          let gabung = null;
+          try { gabung = await supabase(`ujian?key=eq.${kunciUjian}&aktif=eq.true&select=*,soal(*)&soal.order=id.asc`); } catch { gabung = null; }
+          if (gabung && gabung.length > 0 && Array.isArray(gabung[0].soal)) {
+            const { soal: soalGabung, ...barisUjian } = gabung[0];
+            data = [barisUjian]; soalRaw = soalGabung;
+          } else {
+            data = (gabung && gabung.length === 0) ? [] : await supabase(`ujian?key=eq.${kunciUjian}&aktif=eq.true`);
+            soalRaw = data.length > 0 ? await supabaseSemua(`soal?ujian_id=eq.${data[0].id}&order=id.asc`) : [];
+          }
+          if (data.length > 0) { try { localStorage.setItem("cbt_cache_" + kunciUjian, JSON.stringify({ t: Date.now(), data, soalRaw })); } catch {} }
+        } catch (errJaringan) {
+          // Jaringan / server bermasalah: pakai salinan soal yang pernah dimuat di HP ini (maks. 6 jam)
+          let c = null;
+          try { c = JSON.parse(localStorage.getItem("cbt_cache_" + kunciUjian) || "null"); } catch {}
+          if (c && Date.now() - c.t < 6 * 3600 * 1000) { data = c.data; soalRaw = c.soalRaw; }
+          else throw errJaringan;
+        }
         if (data.length > 0) {
-          const soalRaw = await supabaseSemua(`soal?ujian_id=eq.${data[0].id}&order=id.asc`);
           // Parse opsi — bisa berupa array atau JSON string
           const soalParsed = soalRaw.map(s => ({
             ...s,
@@ -1989,6 +2037,7 @@ function LoginScreen({ onGuruLogin, onStudentJoin }) {
                     <div style={{position:"relative"}}>
                       <input
                         type={showPass ? "text" : "password"}
+                        autoComplete="new-password"
                         style={{...fldInput(false), paddingRight:"42px"}}
                         placeholder="Masukkan kata sandi"
                         value={form.password}
@@ -2003,7 +2052,7 @@ function LoginScreen({ onGuruLogin, onStudentJoin }) {
                     onClick={handleGuru}
                     style={{width:"100%", padding:"12px", background:"linear-gradient(135deg,#388e3c,#1b5e20)", border:"none", borderRadius:"9px", color:"#fff", fontSize:"15px", fontWeight:800, letterSpacing:"1.5px", textTransform:"uppercase", cursor:"pointer", boxShadow:"0 4px 16px rgba(46,125,50,0.4)"}}
                   >🔐 Login Admin</button>
-                  {useDemo && <p style={{color:"#999", fontSize:"11px", textAlign:"center", marginTop:"10px"}}>Demo: <strong style={{color:"#388e3c"}}>admin / admin123</strong></p>}
+                  {useDemo && <p style={{color:"#999", fontSize:"11px", textAlign:"center", marginTop:"10px"}}>Demo: <strong style={{color:"#388e3c"}}>admin / spenda123</strong></p>}
                 </>
               )}
             </div>
@@ -4333,14 +4382,17 @@ function MonitorPage({ ujianList }) {
     if (paksa === true) setLoading(true);
     try {
       if (!useDemo) {
-        // Hasil submit (tabel besar): cukup disegarkan tiap 30 detik, atau saat tombol Refresh ditekan
-        if (paksa === true || Date.now() - hasilTerakhirRef.current > 30000) {
-          const dataHasil = await supabaseSemua("hasil?order=id.desc");
+        // Hasil submit (tabel besar): cukup disegarkan tiap 60 detik, atau saat tombol Refresh ditekan
+        if (paksa === true || Date.now() - hasilTerakhirRef.current > 60000) {
+          // Ambil kolom yang dipakai Monitor saja (jauh lebih ringan); bila ada kolom yang belum ada di DB, ambil semua
+          let dataHasil;
+          try { dataHasil = await supabaseSemua("hasil?select=id,nama_siswa,kelas,mapel,nilai,pelanggaran,mencurigakan,ujian_id&order=id.desc"); }
+          catch { dataHasil = await supabaseSemua("hasil?order=id.desc"); }
           setHasilLive(dataHasil);
           hasilTerakhirRef.current = Date.now();
         }
-        // Peserta aktif: heartbeat dikirim tiap ~20 detik, jadi anggap putus bila > 2 menit
-        const cutoff = new Date(Date.now() - 120 * 1000).toISOString();
+        // Peserta aktif: heartbeat dikirim tiap ~30 detik, jadi anggap putus bila > 200 detik
+        const cutoff = new Date(Date.now() - 200 * 1000).toISOString();
         const dataPeserta = await supabaseSemua(
           `peserta_aktif?status=eq.aktif&last_heartbeat=gte.${cutoff}&order=started_at.desc`
         );
@@ -4357,10 +4409,10 @@ function MonitorPage({ ujianList }) {
 
   useEffect(() => { loadData(true); }, [loadData]);
 
-  // Auto-refresh tiap 10 detik (3 detik terlalu berat bila ratusan siswa sedang ujian)
+  // Auto-refresh tiap 15 detik (3 detik terlalu berat bila ratusan siswa sedang ujian)
   useEffect(() => {
     if (!autoRefresh) return;
-    const t = setInterval(() => { if (!document.hidden) loadData(); }, 10000);
+    const t = setInterval(() => { if (!document.hidden) loadData(); }, 15000);
     return () => clearInterval(t);
   }, [autoRefresh, loadData]);
 
@@ -4372,14 +4424,14 @@ function MonitorPage({ ujianList }) {
   const bukaKunci = (nama, kelas) => {
     const key = `${nama}_${kelas}`;
     saveUnlocked([...unlockedSiswa.filter(k => k !== key), key]);
-    notify(`✅ Kunci ujian ${nama} (${kelas}) berhasil dicatat!\nMinta pengawas masukkan kode 2026 di layar kunci siswa.`);
+    notify(`✅ Kunci ujian ${nama} (${kelas}) berhasil dicatat!\nMinta pengawas masukkan kode spenda123 di layar kunci siswa.`);
   };
 
   // Hitung status koneksi peserta berdasarkan last_heartbeat
   const getKoneksiStatus = (lastHeartbeat) => {
     const diff = (Date.now() - new Date(lastHeartbeat).getTime()) / 1000; // detik
-    if (diff < 45) return { label: "Online", color: "var(--green2)", bg: "var(--green3)", icon: "🟢" };
-    if (diff < 100) return { label: "Lag", color: "#b45309", bg: "var(--yellow3)", icon: "🟡" };
+    if (diff < 75) return { label: "Online", color: "var(--green2)", bg: "var(--green3)", icon: "🟢" };
+    if (diff < 150) return { label: "Lag", color: "#b45309", bg: "var(--yellow3)", icon: "🟡" };
     return { label: "Putus", color: "var(--red2)", bg: "var(--red3)", icon: "🔴" };
   };
 
@@ -4627,7 +4679,7 @@ function MonitorPage({ ujianList }) {
       <div className="card">
         <div className="card-header"><h2>🔓 Buka Kunci Siswa</h2></div>
         <div style={{background:"var(--blue3)", borderRadius:"var(--radius2)", padding:"12px 16px", marginBottom:"16px", fontSize:"13px", color:"var(--navy3)"}}>
-          ℹ️ Jika ada siswa yang ujiannya terkunci (3x pelanggaran), minta pengawas mendatangi siswa dan memasukkan kode <strong>2026</strong> di layar kunci yang muncul di browser siswa. Siswa tidak perlu refresh!
+          ℹ️ Jika ada siswa yang ujiannya terkunci (1x pelanggaran = langsung terkunci), minta pengawas mendatangi siswa dan memasukkan kode <strong>spenda123</strong> di layar kunci yang muncul di browser siswa. Siswa tidak perlu refresh! Bila HP siswa terus-menerus terkunci karena pengaturan HP-nya, masukkan kode <strong>admin123</strong> di layar kunci itu: kunci terbuka dan deteksi pelanggaran dimatikan di HP tersebut (tercatat di riwayat siswa).
         </div>
         <BukaKunciManual onBukaKunci={bukaKunci} />
         {unlockedSiswa.length > 0 && (
@@ -4680,7 +4732,7 @@ function BukaKunciManual({ onBukaKunci }) {
       </div>
       {success && (
         <div style={{marginTop:"12px", padding:"10px 14px", background:"var(--green3)", borderRadius:"var(--radius2)", fontSize:"13px", color:"var(--green2)", fontWeight:"600"}}>
-          ✅ Tercatat! Minta pengawas masukkan kode <strong>2026</strong> di layar kunci siswa tersebut.
+          ✅ Tercatat! Minta pengawas masukkan kode <strong>spenda123</strong> di layar kunci siswa tersebut.
         </div>
       )}
     </div>
@@ -5010,6 +5062,18 @@ function HasilPage({ hasilList, ujianList }) {
 // ============================================================
 // STUDENT EXAM (CBT)
 // ============================================================
+// Tandai peserta "selesai" di server, diulang otomatis (maks 6x, jeda bertambah) bila jaringan sibuk.
+function tandaiSelesaiPeserta(id, pelanggaran) {
+  const coba = (n) => {
+    supabase(`peserta_aktif?id=eq.${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "selesai", pelanggaran: pelanggaran || 0 }),
+      prefer: "return=minimal",
+    }).catch(() => { if (n < 6) setTimeout(() => coba(n + 1), 2000 * (n + 1) + Math.random() * 3000); });
+  };
+  setTimeout(() => coba(0), Math.random() * 5000);
+}
+
 function StudentExam({ data, onFinish }) {
   const { ujian, siswa } = data;
   // Acak soal dan opsi saat komponen pertama kali dimuat
@@ -5040,11 +5104,21 @@ function StudentExam({ data, onFinish }) {
   // Hanya pengawas (kode kunci) yang bisa membuka kembali.
   const MAX_VIOLATIONS = 1;
   const ABAIKAN_MS = 2500;   // layar gelap/keluar < 2,5 detik = gangguan sistem singkat, hanya dicatat
-  const BLUR_MS = 1500;      // jendela kehilangan fokus > 1,5 detik = pelanggaran
+  // iPhone: lembar sandi tersimpan (Keychain / Google Password Manager), AutoFill, Control Center, dan
+  // notifikasi membuat jendela "blur" tanpa siswa berpindah aplikasi. Di iPhone toleransinya dilonggarkan.
+  // Berpindah aplikasi sungguhan tetap terdeteksi lewat deteksi layar gelap/tersembunyi (>= 2,5 detik).
+  const IOS_HP = typeof navigator !== "undefined" && /iPhone|iPod/i.test(navigator.userAgent);
+  const BLUR_MS = IOS_HP ? 3000 : 1500;      // jendela kehilangan fokus > 1,5 detik (iPhone 3 detik)
   const SPLIT_RATIO = 0.6;   // area jendela < 60% area layar (Android/iPad) = layar terbelah / jendela mengambang
-  const LUNAK_MAKS = 2;      // kehilangan fokus singkat (notifikasi/pop-up): kejadian ke-1 = PERINGATAN, ke-2 = terkunci
-  const BLUR_LAMA_MS = 8000; // kehilangan fokus > 8 detik = langsung terkunci (bukan sekadar pop-up)
+  const LUNAK_MAKS = IOS_HP ? 6 : 2;      // kehilangan fokus singkat (notifikasi/pop-up): kejadian ke-1 = PERINGATAN, ke-2 = terkunci
+  const BLUR_LAMA_MS = IOS_HP ? 25000 : 8000; // kehilangan fokus > 8 detik = langsung terkunci (bukan sekadar pop-up)
   const lunakRef = useRef(0);
+  // Kode pengawas: spenda123 = buka kunci. admin123 = buka kunci + MATIKAN deteksi pelanggaran di HP ini
+  // (untuk HP yang pengaturannya terus-menerus memicu pelanggaran). Tersimpan di HP tsb selama 12 jam.
+  const KODE_BUKA_KUNCI = "spenda123";
+  const KODE_MATIKAN_DETEKSI = "admin123";
+  const kunciDeteksiMati = "cbt_deteksi_mati_hp";   // berlaku untuk HP ini (siapa pun yang login di HP ini), kedaluwarsa 12 jam
+  const deteksiMatiRef = useRef((() => { try { return Date.now() - Number(localStorage.getItem(kunciDeteksiMati) || 0) < 12 * 3600 * 1000; } catch { return false; } })());
   const pelanggaranAktifRef = useRef(false);   // cegah 1 kejadian terhitung berkali-kali
   const graceSampaiRef = useRef(Date.now() + 8000);  // masa tenggang: setelah kunci dibuka / ujian dimulai, layar butuh waktu stabil
   useEffect(() => {
@@ -5058,6 +5132,7 @@ function StudentExam({ data, onFinish }) {
   // Pencatat pelanggaran terpusat: catat ke log + kunci ujian seketika
   const catatPelanggaran = (jenis, pesan, durasiDetik) => {
     if (submittedRef.current || pelanggaranAktifRef.current) return;
+    if (deteksiMatiRef.current) return;                   // deteksi dimatikan pengawas untuk HP ini
     if (Date.now() < graceSampaiRef.current) return;      // masih masa tenggang
     pelanggaranAktifRef.current = true;
     riwayatPelanggaranRef.current = [
@@ -5068,6 +5143,24 @@ function StudentExam({ data, onFinish }) {
     setLocked(true);
     setWarningMsg(`🔒 Ujian dikunci! ${pesan} Hubungi pengawas untuk membuka kunci.`);
     setShowWarning(true);
+  };
+
+  // Kode pengawas di layar kunci siswa
+  const cobaBukaKunci = () => {
+    const kode = unlockInput.trim();
+    if (kode === KODE_BUKA_KUNCI || kode === KODE_MATIKAN_DETEKSI) {
+      if (kode === KODE_MATIKAN_DETEKSI) {
+        deteksiMatiRef.current = true;
+        try { localStorage.setItem(kunciDeteksiMati, String(Date.now())); } catch {}
+        riwayatPelanggaranRef.current = [
+          ...riwayatPelanggaranRef.current,
+          { waktu: new Date().toISOString(), level: "warning", jenis: "deteksi_dimatikan_pengawas" },
+        ];
+      }
+      setLocked(false); setShowWarning(false); setUnlockInput(""); setUnlockError(""); enterFullscreen();
+    } else {
+      setUnlockError("Kode salah. Hubungi pengawas."); setUnlockInput("");
+    }
   };
 
   // ── Fullscreen ──────────────────────────────────────────────
@@ -5185,7 +5278,7 @@ function StudentExam({ data, onFinish }) {
       clearTimeout(t1); clearTimeout(t2);
       // Tingkat 1 (lunak): fokus hilang 1,5 detik -> pop-up/notifikasi sistem. Peringatan dulu, kunci pada kejadian ke-2.
       t1 = setTimeout(() => {
-        if (!masihKehilanganFokus() || pelanggaranAktifRef.current) return;
+        if (!masihKehilanganFokus() || pelanggaranAktifRef.current || deteksiMatiRef.current) return;
         lunakRef.current += 1;
         if (lunakRef.current >= LUNAK_MAKS) {
           catatPelanggaran("jendela_kehilangan_fokus", `Layar ujian kehilangan fokus ${lunakRef.current}x (membuka aplikasi/jendela lain atau panel notifikasi).`);
@@ -5318,26 +5411,32 @@ function StudentExam({ data, onFinish }) {
 
     // 1) INSERT saat mount — daftarkan peserta sebagai "aktif"
     (async () => {
-      try {
-        const result = await supabase("peserta_aktif", {
-          method: "POST",
-          body: JSON.stringify({
-            ujian_id: ujian.id,
-            nama_siswa: siswa.nama,
-            kelas: siswa.kelas,
-            mapel: ujian.mapel,
-            progress_jawaban: 0,
-            total_soal: soal.length,
-            pelanggaran: 0,
-            riwayat_pelanggaran: [],
-            status: "aktif",
-          }),
-        });
-        if (mounted && result && result[0]) {
-          pesertaAktifIdRef.current = result[0].id;
+      for (let t = 0; t < 4 && mounted; t++) {
+        try {
+          // sebar waktu mulai; bila gagal, coba lagi (tanpa ini siswa tidak muncul di Monitor)
+          await new Promise(r => setTimeout(r, t === 0 ? Math.random() * 3000 : 2000 * t + Math.random() * 2000));
+          if (!mounted) return;
+          const result = await supabase("peserta_aktif", {
+            method: "POST",
+            body: JSON.stringify({
+              ujian_id: ujian.id,
+              nama_siswa: siswa.nama,
+              kelas: siswa.kelas,
+              mapel: ujian.mapel,
+              progress_jawaban: 0,
+              total_soal: soal.length,
+              pelanggaran: 0,
+              riwayat_pelanggaran: [],
+              status: "aktif",
+            }),
+          });
+          if (mounted && result && result[0]) {
+            pesertaAktifIdRef.current = result[0].id;
+          }
+          return;
+        } catch (e) {
+          console.warn("Gagal daftar peserta aktif:", e);
         }
-      } catch (e) {
-        console.warn("Gagal daftar peserta aktif:", e);
       }
     })();
 
@@ -5376,13 +5475,20 @@ function StudentExam({ data, onFinish }) {
     heartbeatStateRef.current = { jawaban, tabViolation, locked, submitting };
   }, [jawaban, tabViolation, locked, submitting]);
 
+  const heartbeatTickRef = useRef(null);
   useEffect(() => {
     if (useDemo) return;
+    let sibuk = false;   // jangan menumpuk permintaan bila server sedang lambat
 
     const tick = async () => {
       const state = heartbeatStateRef.current;
-      if (state.locked || state.submitting) return; // skip kalau terkunci/submitting
+      // Tetap kirim saat TERKUNCI agar pengawas melihat siswa terkunci + jumlah pelanggarannya di Monitor.
+      if (state.submitting || submittedRef.current) return;
       if (!pesertaAktifIdRef.current) return; // belum berhasil INSERT
+      if (sibuk) return;
+      sibuk = true;
+      const ctrl = new AbortController();
+      const to = setTimeout(() => ctrl.abort(), 15000);
       try {
         const progress = state.jawaban.filter(adaJawaban).length;
         await supabase(`peserta_aktif?id=eq.${pesertaAktifIdRef.current}`, {
@@ -5394,26 +5500,38 @@ function StudentExam({ data, onFinish }) {
             last_heartbeat: new Date().toISOString(),
           }),
           prefer: "return=minimal",
+          signal: ctrl.signal,
         });
       } catch (e) {
         // Diam saja — jangan ganggu ujian siswa kalau heartbeat gagal
         console.warn("Heartbeat gagal:", e.message);
+      } finally {
+        clearTimeout(to);
+        sibuk = false;
       }
     };
+    heartbeatTickRef.current = tick;
 
-    // 980 siswa x heartbeat tiap 5 detik = ~200 tulisan/detik ke Supabase -> server kewalahan,
-    // pengiriman jawaban/hasil jadi timeout. Sekarang tiap ~20 detik dengan waktu mulai diacak.
+    // 850 siswa x heartbeat tiap 5 detik = ~170 tulisan/detik ke Supabase -> server kewalahan,
+    // pengiriman jawaban/hasil jadi timeout. Sekarang tiap ~30 detik dengan waktu mulai diacak (~28 tulisan/detik).
     const startupDelay = setTimeout(() => {
       tick(); // kirim segera
     }, 1000 + Math.random() * 5000);
     let t = null;
-    const mulaiInterval = setTimeout(() => { t = setInterval(tick, 20000); }, 6000 + Math.random() * 4000);
+    const mulaiInterval = setTimeout(() => { t = setInterval(tick, 30000); }, 6000 + Math.random() * 4000);
     return () => {
       clearTimeout(startupDelay);
       clearTimeout(mulaiInterval);
       if (t) clearInterval(t);
     };
   }, []); // empty deps — interval dibuat sekali saja
+
+  // Begitu ujian terkunci, laporkan ke Monitor (disebar 0,5–2 detik)
+  useEffect(() => {
+    if (!locked || useDemo) return;
+    const t = setTimeout(() => { if (heartbeatTickRef.current) heartbeatTickRef.current(); }, 500 + Math.random() * 1500);
+    return () => clearTimeout(t);
+  }, [locked]);
 
   // ── Submit INSTAN ───────────────────────────────────────────
   // Layar hasil langsung tampil; pengiriman ke server berjalan di latar
@@ -5437,7 +5555,7 @@ function StudentExam({ data, onFinish }) {
       hasilData.id = Date.now();
       DEMO_HASIL.push(hasilData);
     } else {
-      kirimHasil.enqueue(hasilData, pesertaAktifIdRef.current);
+      kirimHasil.enqueue(hasilData, pesertaAktifIdRef.current, auto === true);
     }
 
     onFinish({ ...hasilData });
@@ -5581,9 +5699,7 @@ function StudentExam({ data, onFinish }) {
                     style={{width:"100%",padding:"12px 16px",border:`1.5px solid ${unlockError?"var(--red)":"var(--border)"}`,borderRadius:"var(--radius2)",fontSize:"15px",marginBottom:"8px",textAlign:"center",letterSpacing:"4px",outline:"none"}}
                     onKeyDown={e => {
                       if (e.key === "Enter") {
-                        if (unlockInput === "2026") {
-                          setLocked(false); setShowWarning(false); setUnlockInput(""); setUnlockError(""); enterFullscreen();
-                        } else { setUnlockError("Kode salah. Hubungi pengawas."); setUnlockInput(""); }
+                        cobaBukaKunci();
                       }
                     }}
                     autoComplete="off"
@@ -5593,9 +5709,7 @@ function StudentExam({ data, onFinish }) {
                     className="btn btn-green"
                     style={{width:"100%",padding:"12px",fontSize:"15px",fontWeight:"700"}}
                     onClick={() => {
-                      if (unlockInput === "2026") {
-                        setLocked(false); setShowWarning(false); setUnlockInput(""); setUnlockError(""); enterFullscreen();
-                      } else { setUnlockError("Kode salah. Hubungi pengawas."); setUnlockInput(""); }
+                      cobaBukaKunci();
                     }}
                   >🔓 Buka Kunci</button>
                 </div>
@@ -5665,11 +5779,7 @@ function StudentExam({ data, onFinish }) {
                   };
                   submittedRef.current = true;
                   if (!useDemo && pesertaAktifIdRef.current) {
-                    supabase(`peserta_aktif?id=eq.${pesertaAktifIdRef.current}`, {
-                      method: "PATCH",
-                      body: JSON.stringify({ status: "selesai", pelanggaran: tabViolation }),
-                      prefer: "return=minimal",
-                    }).catch(() => {});
+                    tandaiSelesaiPeserta(pesertaAktifIdRef.current, tabViolation);
                   }
                   if (document.exitFullscreen) document.exitFullscreen().catch(()=>{});
                   onFinish(hasilData);
@@ -5713,9 +5823,7 @@ function StudentExam({ data, onFinish }) {
                   style={{width:"100%",padding:"12px 16px",border:`1.5px solid ${unlockError?"var(--red)":"var(--border)"}`,borderRadius:"var(--radius2)",fontSize:"15px",marginBottom:"8px",textAlign:"center",letterSpacing:"4px",outline:"none"}}
                   onKeyDown={e => {
                     if (e.key === "Enter") {
-                      if (unlockInput === "2026") {
-                        setLocked(false); setShowWarning(false); setUnlockInput(""); setUnlockError(""); enterFullscreen();
-                      } else { setUnlockError("Kode salah. Hubungi pengawas."); setUnlockInput(""); }
+                      cobaBukaKunci();
                     }
                   }}
                   autoComplete="off"
@@ -5725,9 +5833,7 @@ function StudentExam({ data, onFinish }) {
                   className="btn btn-green"
                   style={{width:"100%",padding:"12px",fontSize:"15px",fontWeight:"700"}}
                   onClick={() => {
-                    if (unlockInput === "2026") {
-                      setLocked(false); setShowWarning(false); setUnlockInput(""); setUnlockError(""); enterFullscreen();
-                    } else { setUnlockError("Kode salah. Hubungi pengawas."); setUnlockInput(""); }
+                    cobaBukaKunci();
                   }}
                 >🔓 Buka Kunci</button>
               </div>
@@ -5904,6 +6010,7 @@ function ResultScreen({ result, onBack }) {
               <>
                 ⚠️ Jawaban belum terkirim (koneksi bermasalah). Sistem mencoba lagi otomatis — jangan tutup halaman ini.
                 <button className="btn btn-red" style={{display:"block", marginTop:"8px", padding:"6px 14px", fontSize:"12px"}} onClick={() => kirimHasil.flush()}>🔄 Kirim Ulang Sekarang</button>
+                {kirimHasil.lastError && <div style={{marginTop:"6px", fontSize:"11px", fontWeight:500, wordBreak:"break-word"}}>Detail: {kirimHasil.lastError}</div>}
               </>
             )}
           </div>
@@ -5913,4 +6020,3 @@ function ResultScreen({ result, onBack }) {
     </div>
   );
 }
-    
