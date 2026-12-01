@@ -379,10 +379,30 @@ async function supabase(path, options = {}) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.message || "Supabase error");
+    const e = new Error(err.message || "Supabase error");
+    e.status = res.status;
+    throw e;
   }
   const text = await res.text();
   return text ? JSON.parse(text) : [];
+}
+
+// ============================================================
+// AMBIL SEMUA BARIS (paginasi)
+// Supabase/PostgREST hanya mengembalikan MAKSIMAL 1000 baris per permintaan.
+// Tanpa paginasi, soal ujian yang baru dibuat (ujian_id terbesar) ikut terpotong
+// sehingga dashboard admin tampak kosong, dan hasil siswa >1000 tidak tampil.
+// ============================================================
+async function supabaseSemua(path, ukuranHalaman = 1000, maksHalaman = 60) {
+  const semua = [];
+  const sambung = path.includes("?") ? "&" : "?";
+  for (let h = 0; h < maksHalaman; h++) {
+    const rows = await supabase(`${path}${sambung}limit=${ukuranHalaman}&offset=${semua.length}`);
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    semua.push(...rows);
+    if (rows.length < Math.min(ukuranHalaman, 100)) break;   // halaman terakhir (jelas lebih kecil dari batas server)
+  }
+  return semua;
 }
 
 // ============================================================
@@ -534,7 +554,18 @@ const kirimHasil = {
     this.writeBox(box);
     this.retryCount = 0;
     this.setStatus("sending");
-    this.flush();
+    // Sebar waktu kirim 0-4 detik agar ratusan siswa yang selesai bersamaan tidak menghantam server di detik yang sama
+    setTimeout(() => this.flush(), Math.random() * 4000);
+  },
+
+  // Apakah hasil siswa ini SUDAH ada di server? (mencegah data ganda bila kiriman sebelumnya
+  // sebenarnya berhasil tetapi balasannya terlambat / koneksi putus)
+  async sudahAdaDiServer(h) {
+    try {
+      const q = `hasil?ujian_id=eq.${encodeURIComponent(h.ujian_id)}&nama_siswa=eq.${encodeURIComponent(h.nama_siswa)}&kelas=eq.${encodeURIComponent(h.kelas)}&select=id&limit=1`;
+      const rows = await supabase(q);
+      return Array.isArray(rows) && rows.length > 0;
+    } catch { return false; }
   },
 
   async flush() {
@@ -549,11 +580,32 @@ const kirimHasil = {
       while (box.length > 0) {
         const item = box[0];
         try {
-          const ctrl = new AbortController();
-          const to = setTimeout(() => ctrl.abort(), 15000);
-          try {
-            await supabase("hasil", { method: "POST", body: JSON.stringify(item.hasil), prefer: "return=minimal", signal: ctrl.signal });
-          } finally { clearTimeout(to); }
+          // Percobaan ulang: cek dulu apakah kiriman sebelumnya ternyata sudah masuk (hindari data ganda)
+          if (item.dicoba && await this.sudahAdaDiServer(item.hasil)) {
+            // sudah ada di server -> anggap berhasil
+          } else {
+            const kirim = async (payload) => {
+              const ctrl = new AbortController();
+              const to = setTimeout(() => ctrl.abort(), 30000);
+              try {
+                await supabase("hasil", { method: "POST", body: JSON.stringify(payload), prefer: "return=minimal", signal: ctrl.signal });
+              } finally { clearTimeout(to); }
+            };
+            // Tandai sudah pernah dicoba (disimpan agar tetap diingat walau aplikasi ditutup)
+            item.dicoba = true;
+            this.writeBox(this.readBox().map(x => x.uid === item.uid ? { ...x, dicoba: true } : x));
+            let payload = { ...item.hasil };
+            // Jika kolom tambahan belum ada di tabel "hasil", buang kolom itu agar NILAI tetap masuk
+            for (let t = 0; t < 4; t++) {
+              try { await kirim(payload); break; }
+              catch (e) {
+                const m = String(e.message || "");
+                const kolom = ["mencurigakan", "pelanggaran", "ujian_id"].find(k => new RegExp("\\b" + k + "\\b", "i").test(m) && k in payload);
+                if (e.status >= 400 && e.status < 500 && kolom && kolom !== "ujian_id") { delete payload[kolom]; continue; }
+                throw e;
+              }
+            }
+          }
         } catch (e) {
           console.warn("Kirim hasil gagal, akan dicoba lagi:", e);
           gagal = true;
@@ -576,7 +628,7 @@ const kirimHasil = {
     if (gagal) {
       this.setStatus("error");
       // coba lagi otomatis: 3 dtk, 6 dtk, 12 dtk, lalu tiap 30 dtk
-      const delay = Math.min(3000 * Math.pow(2, this.retryCount), 30000);
+      const delay = Math.min(3000 * Math.pow(2, this.retryCount), 30000) + Math.random() * 2500;
       this.retryCount++;
       this.retryTimer = setTimeout(() => this.flush(), delay);
     } else {
@@ -587,6 +639,8 @@ const kirimHasil = {
 };
 if (typeof window !== "undefined") {
   window.addEventListener("online", () => kirimHasil.flush());
+  // iPhone sering membekukan tab di latar belakang -> kirim ulang begitu layar aktif lagi
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && kirimHasil.pending() > 0) kirimHasil.flush(); });
 }
 
 // ============================================================
@@ -1087,8 +1141,8 @@ function formatTime(s) {
 async function cekPesertaAktif(ujianId = null) {
   if (useDemo) return []; // mode demo tidak ada tracking live
   try {
-    // Heartbeat dianggap masih hidup jika < 30 detik
-    const cutoff = new Date(Date.now() - 30 * 1000).toISOString();
+    // Heartbeat (tiap ~20 detik) dianggap masih hidup jika < 90 detik
+    const cutoff = new Date(Date.now() - 90 * 1000).toISOString();
     let path = `peserta_aktif?status=eq.aktif&last_heartbeat=gte.${cutoff}`;
     if (ujianId !== null) path += `&ujian_id=eq.${ujianId}`;
     return await supabase(path);
@@ -1699,7 +1753,7 @@ function LoginScreen({ onGuruLogin, onStudentJoin }) {
       } else {
         const data = await supabase(`ujian?key=eq.${form.examKey.toUpperCase()}&aktif=eq.true`);
         if (data.length > 0) {
-          const soalRaw = await supabase(`soal?ujian_id=eq.${data[0].id}&order=id.asc`);
+          const soalRaw = await supabaseSemua(`soal?ujian_id=eq.${data[0].id}&order=id.asc`);
           // Parse opsi — bisa berupa array atau JSON string
           const soalParsed = soalRaw.map(s => ({
             ...s,
@@ -1971,6 +2025,7 @@ function GuruDashboard({ guru, onLogout }) {
   const [, setKkmVer] = useState(0);          // memicu render ulang setelah KKM berubah
   const isAdmin = guru && guru.username === "admin";
 
+  const [loadError, setLoadError] = useState("");
   const loadData = useCallback(async () => {
     setLoading(true);
     await muatKkm();                          // KKM per mapel (tidak pernah melempar error)
@@ -1980,25 +2035,35 @@ function GuruDashboard({ guru, onLogout }) {
         setUjianList([...DEMO_UJIAN]);
         setHasilList([...DEMO_HASIL]);
       } else {
-        // Load ujian, soal, dan hasil sekaligus
+        // Load ujian, soal, dan hasil sekaligus.
+        // PENTING: pakai paginasi. Supabase membatasi 1000 baris per permintaan, sehingga
+        // tanpa paginasi soal ujian terbaru "hilang" dan dashboard tampak kosong.
         const [ujianRaw, soalRaw, hasilRaw] = await Promise.all([
-          supabase("ujian?order=id.desc"),
-          supabase("soal?order=ujian_id.asc,id.asc"),
-          supabase("hasil?order=id.desc"),
+          supabaseSemua("ujian?order=id.desc"),
+          supabaseSemua("soal?order=ujian_id.asc,id.asc"),
+          supabaseSemua("hasil?order=id.desc"),
         ]);
-        // Gabungkan soal ke masing-masing ujian
-        const ujianDenganSoal = ujianRaw.map(u => ({
-          ...u,
-          soal: soalRaw.filter(s => s.ujian_id === u.id).map(s => ({
-            ...s,
-            opsi: Array.isArray(s.opsi) ? s.opsi : (typeof s.opsi === 'string' ? JSON.parse(s.opsi) : []),
-          }))
-        }));
+        const parseOpsi = (o) => {
+          if (Array.isArray(o)) return o;
+          if (typeof o === "string") { try { const v = JSON.parse(o); return Array.isArray(v) ? v : []; } catch { return []; } }
+          return [];
+        };
+        // Kelompokkan soal per ujian (lebih cepat daripada filter berulang)
+        const soalPerUjian = new Map();
+        for (const sl of soalRaw) {
+          const k = String(sl.ujian_id);
+          if (!soalPerUjian.has(k)) soalPerUjian.set(k, []);
+          soalPerUjian.get(k).push({ ...sl, opsi: parseOpsi(sl.opsi) });
+        }
+        const ujianDenganSoal = ujianRaw.map(u => ({ ...u, soal: soalPerUjian.get(String(u.id)) || [] }));
         setUjianList(ujianDenganSoal);
         setHasilList(hasilRaw);
+        setLoadError("");
       }
     } catch(e) {
       console.error("Gagal load data:", e);
+      // Jangan diam-diam menampilkan dashboard kosong: beri tahu guru bahwa pemuatan GAGAL
+      setLoadError("Data gagal dimuat dari server (" + (e.message || "koneksi bermasalah") + "). Data di layar mungkin belum lengkap.");
     }
     setLoading(false);
   }, []);
@@ -2040,6 +2105,12 @@ function GuruDashboard({ guru, onLogout }) {
         </div>
       </div>
       <div className="main">
+        {loadError && !loading && (
+          <div style={{background:"#fee2e2", border:"1.5px solid #ef4444", color:"#991b1b", borderRadius:"10px", padding:"12px 16px", margin:"0 0 14px", fontSize:"13px", fontWeight:600, display:"flex", gap:"12px", alignItems:"center", justifyContent:"space-between", flexWrap:"wrap"}}>
+            <span>⚠️ {loadError}</span>
+            <button className="btn btn-red" style={{padding:"6px 14px", fontSize:"12px"}} onClick={loadData}>🔄 Muat Ulang</button>
+          </div>
+        )}
         {loading ? (
           <SkeletonHalaman />
         ) : (
@@ -3339,11 +3410,52 @@ function SoalPage({ ujianList, onRefresh }) {
           .then(res => {
             const doc = new DOMParser().parseFromString(res.value, "text/html");
             const rows = [];
-            doc.querySelectorAll("table tr").forEach(tr => {
-              const baris = Array.from(tr.querySelectorAll("th,td")).map(td => {
-                const ps = Array.from(td.querySelectorAll("p")).map(p => p.textContent.trim()).filter(Boolean);
-                return ps.length ? ps.join(" ") : td.textContent.trim();
-              });
+            // Ambil isi sel SECARA UTUH: paragraf, baris baru (Shift+Enter), daftar bernomor/berbutir,
+            // tabel di dalam sel, serta pangkat/indeks (x², H₂O). Versi lama hanya membaca <p>
+            // sehingga isi daftar / teks setelah baris baru ikut hilang (soal tampak terpotong).
+            const SUP = {"0":"⁰","1":"¹","2":"²","3":"³","4":"⁴","5":"⁵","6":"⁶","7":"⁷","8":"⁸","9":"⁹","+":"⁺","-":"⁻","n":"ⁿ","(":"⁽",")":"⁾"};
+            const SUB = {"0":"₀","1":"₁","2":"₂","3":"₃","4":"₄","5":"₅","6":"₆","7":"₇","8":"₈","9":"₉","+":"₊","-":"₋","(":"₍",")":"₎"};
+            const keUnicode = (str, peta) => { let o = ""; for (const ch of str) { if (!(ch in peta)) return null; o += peta[ch]; } return o; };
+            const ekstrakSel = (sel) => {
+              let out = "";
+              const akhirBaris = () => { if (out && !out.endsWith("\n")) out += "\n"; };
+              const jalan = (node) => {
+                node.childNodes.forEach(n => {
+                  if (n.nodeType === 3) { out += n.nodeValue; return; }
+                  if (n.nodeType !== 1) return;
+                  const tag = n.tagName.toLowerCase();
+                  if (tag === "br") { out += "\n"; return; }
+                  if (tag === "img") return;
+                  if (tag === "sup" || tag === "sub") {
+                    const t = n.textContent;
+                    const u = keUnicode(t, tag === "sup" ? SUP : SUB);
+                    out += u !== null ? u : ((tag === "sup" ? "^" : "_") + (t.length > 1 ? "{" + t + "}" : t));
+                    return;
+                  }
+                  if (tag === "table") {
+                    akhirBaris();
+                    n.querySelectorAll("tr").forEach(tr => {
+                      out += Array.from(tr.children).map(c => c.textContent.trim().replace(/\s+/g, " ")).join("  |  ") + "\n";
+                    });
+                    return;
+                  }
+                  if (tag === "ol" || tag === "ul") {
+                    let k = 0;
+                    Array.from(n.children).forEach(li => { akhirBaris(); k++; out += (tag === "ol" ? k + ". " : "• "); jalan(li); });
+                    akhirBaris();
+                    return;
+                  }
+                  if (tag === "p" || tag === "div" || tag === "li") { akhirBaris(); jalan(n); akhirBaris(); return; }
+                  jalan(n);
+                });
+              };
+              jalan(sel);
+              return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+            };
+            // Hanya baris tabel UTAMA (bukan tabel kecil di dalam sel) dan hanya sel miliknya sendiri,
+            // agar kolom tidak bergeser.
+            Array.from(doc.querySelectorAll("table tr")).filter(tr => !tr.closest("td, th")).forEach(tr => {
+              const baris = Array.from(tr.children).filter(c => /^(td|th)$/i.test(c.tagName)).map(td => ekstrakSel(td));
               // Gambar yang ditempel di sel tabel (mis. soal "Look at the picture") ikut dibawa
               const img = tr.querySelector("img");
               const src = img ? (img.getAttribute("src") || "") : "";
@@ -3455,17 +3567,24 @@ function SoalPage({ ujianList, onRefresh }) {
     for (const block of blocks) {
       const lines = block.split("\n").map(l => l.trim()).filter(Boolean);
       if (lines.length < 3) continue;
-      const pertanyaan = lines[0].replace(/^\d+[\.\)]\s*/, "").trim();
+      let pertanyaan = lines[0].replace(/^\d+[\.\)]\s*/, "").trim();
       const opsi = [];
       let jawaban = 0;
       let bobot = 1;
       let kunciGanda = null;
+      let sudahJawaban = false;
       for (let i = 1; i < lines.length; i++) {
         const bbtMatch = lines[i].match(/^[Bb]obot\s*:\s*([\d.,]+)/);
         if (bbtMatch) bobot = parseBobot(bbtMatch[1]) ?? 1;
         const match = lines[i].match(/^([A-D])[\.\)]\s*(.+)/i);
         if (match) opsi.push(match[2].trim());
         const jwbMatch = lines[i].match(/^[Jj]awaban\s*:\s*(.+)$/);
+        if (jwbMatch) sudahJawaban = true;
+        // Baris lanjutan (soal / opsi yang ditulis lebih dari satu baris) ikut disatukan, tidak dibuang
+        if (!match && !jwbMatch && !bbtMatch && !sudahJawaban) {
+          if (opsi.length === 0) pertanyaan += "\n" + lines[i];
+          else opsi[opsi.length - 1] += "\n" + lines[i];
+        }
         if (jwbMatch) {
           const pk = parseKunci(jwbMatch[1]);
           if (pk.idx.length) { jawaban = pk.idx[0]; kunciGanda = pk.idx.length > 1 ? pk.huruf : null; }
@@ -4206,17 +4325,23 @@ function MonitorPage({ ujianList }) {
     try { return JSON.parse(localStorage.getItem("unlocked_siswa") || "[]"); } catch { return []; }
   });
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const hasilTerakhirRef = useRef(0);
+  const loadData = useCallback(async (paksa = false) => {
+    // Jangan menumpuk permintaan bila pemuatan sebelumnya belum selesai
+    if (loadData._sibuk) return;
+    loadData._sibuk = true;
+    if (paksa === true) setLoading(true);
     try {
       if (!useDemo) {
-        // Ambil hasil submit
-        const dataHasil = await supabase("hasil?order=id.desc");
-        setHasilLive(dataHasil);
-        // Ambil peserta yang sedang aktif ujian
-        // Hanya ambil yang heartbeat < 60 detik (yang lebih lama dianggap putus)
-        const cutoff = new Date(Date.now() - 60 * 1000).toISOString();
-        const dataPeserta = await supabase(
+        // Hasil submit (tabel besar): cukup disegarkan tiap 30 detik, atau saat tombol Refresh ditekan
+        if (paksa === true || Date.now() - hasilTerakhirRef.current > 30000) {
+          const dataHasil = await supabaseSemua("hasil?order=id.desc");
+          setHasilLive(dataHasil);
+          hasilTerakhirRef.current = Date.now();
+        }
+        // Peserta aktif: heartbeat dikirim tiap ~20 detik, jadi anggap putus bila > 2 menit
+        const cutoff = new Date(Date.now() - 120 * 1000).toISOString();
+        const dataPeserta = await supabaseSemua(
           `peserta_aktif?status=eq.aktif&last_heartbeat=gte.${cutoff}&order=started_at.desc`
         );
         setPesertaLive(dataPeserta);
@@ -4226,15 +4351,16 @@ function MonitorPage({ ujianList }) {
       }
       setLastRefresh(new Date());
     } catch(e) { console.error(e); }
+    loadData._sibuk = false;
     setLoading(false);
   }, []);
 
-  useEffect(() => { loadData(); }, [loadData]);
+  useEffect(() => { loadData(true); }, [loadData]);
 
-  // Auto-refresh setiap 3 detik (untuk monitoring real-time)
+  // Auto-refresh tiap 10 detik (3 detik terlalu berat bila ratusan siswa sedang ujian)
   useEffect(() => {
     if (!autoRefresh) return;
-    const t = setInterval(loadData, 3000);
+    const t = setInterval(() => { if (!document.hidden) loadData(); }, 10000);
     return () => clearInterval(t);
   }, [autoRefresh, loadData]);
 
@@ -4252,8 +4378,8 @@ function MonitorPage({ ujianList }) {
   // Hitung status koneksi peserta berdasarkan last_heartbeat
   const getKoneksiStatus = (lastHeartbeat) => {
     const diff = (Date.now() - new Date(lastHeartbeat).getTime()) / 1000; // detik
-    if (diff < 10) return { label: "Online", color: "var(--green2)", bg: "var(--green3)", icon: "🟢" };
-    if (diff < 30) return { label: "Lag", color: "#b45309", bg: "var(--yellow3)", icon: "🟡" };
+    if (diff < 45) return { label: "Online", color: "var(--green2)", bg: "var(--green3)", icon: "🟢" };
+    if (diff < 100) return { label: "Lag", color: "#b45309", bg: "var(--yellow3)", icon: "🟡" };
     return { label: "Putus", color: "var(--red2)", bg: "var(--red3)", icon: "🔴" };
   };
 
@@ -4299,7 +4425,7 @@ function MonitorPage({ ujianList }) {
           </div>
           <div style={{fontSize:"11px", color:"var(--gray)"}}>Update: {lastRefresh.toLocaleTimeString('id-ID')}</div>
           <div style={{display:"flex", gap:"6px"}}>
-            <button className="btn btn-blue" style={{fontSize:"11px", padding:"4px 10px"}} onClick={loadData} disabled={loading}>
+            <button className="btn btn-blue" style={{fontSize:"11px", padding:"4px 10px"}} onClick={() => loadData(true)} disabled={loading}>
               {loading ? "..." : "🔄 Refresh"}
             </button>
             <button className={`btn ${autoRefresh ? "btn-red" : "btn-green"}`} style={{fontSize:"11px", padding:"4px 10px"}} onClick={() => setAutoRefresh(v => !v)}>
@@ -4915,18 +5041,24 @@ function StudentExam({ data, onFinish }) {
   const MAX_VIOLATIONS = 1;
   const ABAIKAN_MS = 2500;   // layar gelap/keluar < 2,5 detik = gangguan sistem singkat, hanya dicatat
   const BLUR_MS = 1500;      // jendela kehilangan fokus > 1,5 detik = pelanggaran
-  const SPLIT_RATIO = 0.7;   // area jendela < 70% area layar (HP/tablet) = layar terbelah / jendela mengambang
+  const SPLIT_RATIO = 0.6;   // area jendela < 60% area layar (Android/iPad) = layar terbelah / jendela mengambang
   const LUNAK_MAKS = 2;      // kehilangan fokus singkat (notifikasi/pop-up): kejadian ke-1 = PERINGATAN, ke-2 = terkunci
   const BLUR_LAMA_MS = 8000; // kehilangan fokus > 8 detik = langsung terkunci (bukan sekadar pop-up)
   const lunakRef = useRef(0);
   const pelanggaranAktifRef = useRef(false);   // cegah 1 kejadian terhitung berkali-kali
+  const graceSampaiRef = useRef(Date.now() + 8000);  // masa tenggang: setelah kunci dibuka / ujian dimulai, layar butuh waktu stabil
   useEffect(() => {
-    if (!locked && !showWarning) pelanggaranAktifRef.current = false;
+    if (!locked && !showWarning) {
+      pelanggaranAktifRef.current = false;
+      graceSampaiRef.current = Date.now() + 8000;   // cegah kunci langsung terpasang lagi (kunci berulang di iPhone)
+      lunakRef.current = 0;
+    }
   }, [locked, showWarning]);
 
   // Pencatat pelanggaran terpusat: catat ke log + kunci ujian seketika
   const catatPelanggaran = (jenis, pesan, durasiDetik) => {
     if (submittedRef.current || pelanggaranAktifRef.current) return;
+    if (Date.now() < graceSampaiRef.current) return;      // masih masa tenggang
     pelanggaranAktifRef.current = true;
     riwayatPelanggaranRef.current = [
       ...riwayatPelanggaranRef.current,
@@ -5090,8 +5222,13 @@ function StudentExam({ data, onFinish }) {
     if (submitting) return;
     const sentuh = (navigator.maxTouchPoints || 0) > 0 && window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
     if (!sentuh) return;
+    // iPhone/iPod TIDAK punya layar terbelah atau jendela mengambang. Tinggi jendela Safari/Chrome iOS
+    // selalu lebih kecil dari tinggi layar karena bilah alamat & bilah bawah, sehingga rasio sering
+    // < 70% -> siswa iPhone terkunci terus dengan alasan palsu "layar mengambang". Nonaktifkan di iPhone.
+    if (/iPhone|iPod/i.test(navigator.userAgent)) return;
     let abaikanSampai = Date.now() + 2500;      // beri waktu layar stabil saat mulai/rotasi
     let t = null;
+    let beruntun = 0;                           // harus terdeteksi 2x berturut-turut (bukan kedipan sesaat)
     const rasio = () => {
       const w = window.screen.width, h = window.screen.height;
       const landscape = window.innerWidth > window.innerHeight;
@@ -5105,8 +5242,11 @@ function StudentExam({ data, onFinish }) {
       return rasio() < SPLIT_RATIO;
     };
     const periksa = () => {
-      if (Date.now() < abaikanSampai || document.hidden) return;
-      if (kecil()) catatPelanggaran("layar_terbelah", "Terdeteksi layar terbelah / dua jendela / jendela mengambang.");
+      if (Date.now() < abaikanSampai || document.hidden) { beruntun = 0; return; }
+      if (kecil()) {
+        beruntun++;
+        if (beruntun >= 2) catatPelanggaran("layar_terbelah", "Terdeteksi layar terbelah / dua jendela / jendela mengambang.");
+      } else beruntun = 0;
     };
     const onResize = () => {
       clearTimeout(t);
@@ -5261,14 +5401,17 @@ function StudentExam({ data, onFinish }) {
       }
     };
 
-    // Tunggu 1 detik agar INSERT awal sempat selesai dulu, baru mulai heartbeat
+    // 980 siswa x heartbeat tiap 5 detik = ~200 tulisan/detik ke Supabase -> server kewalahan,
+    // pengiriman jawaban/hasil jadi timeout. Sekarang tiap ~20 detik dengan waktu mulai diacak.
     const startupDelay = setTimeout(() => {
       tick(); // kirim segera
-    }, 1000);
-    const t = setInterval(tick, 5000);
+    }, 1000 + Math.random() * 5000);
+    let t = null;
+    const mulaiInterval = setTimeout(() => { t = setInterval(tick, 20000); }, 6000 + Math.random() * 4000);
     return () => {
       clearTimeout(startupDelay);
-      clearInterval(t);
+      clearTimeout(mulaiInterval);
+      if (t) clearInterval(t);
     };
   }, []); // empty deps — interval dibuat sekali saja
 
@@ -5372,7 +5515,7 @@ function StudentExam({ data, onFinish }) {
                 <div style={{display:"flex", justifyContent:"space-between", alignItems:"flex-start", gap:"12px"}}>
                   <div style={{flex:1}}>
                     <div style={{fontSize:"12px", fontWeight:"700", color:"var(--blue)", marginBottom:"4px"}}>Soal {i+1} {ragu[i] && <span style={{color:"#b45309", background:"#fef3c7", borderRadius:"99px", padding:"1px 8px", marginLeft:"6px"}}>🚩 Ragu-ragu</span>}</div>
-                    <div style={{fontSize:"14px", color:"var(--navy)", marginBottom:"8px"}}>{s.pertanyaan.length > 80 ? s.pertanyaan.slice(0,80)+"..." : s.pertanyaan}</div>
+                    <div style={{fontSize:"14px", color:"var(--navy)", marginBottom:"8px", wordBreak:"break-word", overflowWrap:"anywhere"}}><MathText text={s.pertanyaan} /></div>
                     {adaJawaban(jawaban[i]) ? (
                       <span style={{fontSize:"12px", padding:"3px 10px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontWeight:"600"}}>
                         Jawaban: {typeof jawaban[i] === "string" ? jawaban[i] : (Array.isArray(jawaban[i]) ? jawaban[i] : [jawaban[i]]).map(k => `${HURUF[k]}. ${s.opsi[k]}`).join("  •  ")}
@@ -5770,3 +5913,4 @@ function ResultScreen({ result, onBack }) {
     </div>
   );
 }
+    
