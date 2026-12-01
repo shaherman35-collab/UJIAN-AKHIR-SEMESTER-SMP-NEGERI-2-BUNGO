@@ -603,7 +603,8 @@ const kirimHasil = {
         const item = box[0];
         try {
           // Percobaan ulang: cek dulu apakah kiriman sebelumnya ternyata sudah masuk (hindari data ganda)
-          if (item.dicoba && await this.sudahAdaDiServer(item.hasil)) {
+          const lama = Date.now() - (parseInt(String(item.uid).split("_")[0], 10) || Date.now()) > 120000;
+          if ((item.dicoba || lama) && await this.sudahAdaDiServer(item.hasil)) {
             // sudah ada di server -> anggap berhasil
           } else {
             const kirim = async (payload) => {
@@ -2338,7 +2339,6 @@ function DashboardPage({ ujianList, hasilList, onNavigate }) {
   const stats = [
     { icon:"📋", label:"Total Ujian",    val: ujianList.length, bg:"#dbeafe", color:"#1d4ed8", sub:`${ujianAktif} aktif sekarang` },
     { icon:"✅", label:"Ujian Aktif",    val: ujianAktif,       bg:"#dcfce7", color:"#15803d", sub:"sedang berlangsung" },
-    { icon:"👥", label:"Total Peserta",  val: hasilList.length, bg:"#fef3c7", color:"#b45309", sub:`${lulus} siswa lulus` },
     { icon:"⭐", label:"Rata-rata Nilai", val: rataRata,        bg:"#f3e8ff", color:"#6d28d9", sub:`${pctLulus}% di atas KKM` },
   ];
 
@@ -3404,6 +3404,17 @@ function SoalPage({ ujianList, onRefresh }) {
     setSaving(false);
   };
 
+  // Ringkasan soal yang tetap dimasukkan tetapi perlu dicek/diedit guru
+  const ringkasCek = (arr) => (arr || []).filter(x => x.perlu_cek)
+    .map(x => `• Soal No ${x.no_file}: ${x.perlu_cek}`).join("\n");
+  const pesanBaca = (parsed) => {
+    const cek = ringkasCek(parsed);
+    const n = parsed.filter(x => x.perlu_cek).length;
+    return `✅ Berhasil membaca ${parsed.length} soal (semua dimasukkan).` +
+      (n ? `\n⚠️ ${n} soal perlu kamu cek/edit setelah import (diberi awalan [CEK] di depan soal):\n${cek}` : "") +
+      `\nCek preview lalu klik Import.`;
+  };
+
   // ── EXCEL PARSER ──────────────────────────────────────────
   const parseExcel = (file) => {
     setUploadStatus("⏳ Membaca file Excel...");
@@ -3422,7 +3433,7 @@ function SoalPage({ ujianList, onRefresh }) {
             setUploadStatus("❌ Tidak ada soal yang terbaca. Pastikan memakai template dan kolom Kunci Jawaban diisi A/B/C/D." + (parsed.dilewati ? ` (${parsed.dilewati} baris dilewati karena kunci/opsi tidak lengkap)` : ""));
           } else {
             setPreviewSoal(parsed);
-            setUploadStatus(`✅ Berhasil membaca ${parsed.length} soal.${parsed.dilewati ? ` (${parsed.dilewati} baris dilewati: kunci jawaban/opsi tidak lengkap)` : ""} Cek preview lalu klik Import.`);
+            setUploadStatus(pesanBaca(parsed));
           }
         } else {
           setUploadStatus("❌ Library Excel belum siap. Refresh halaman dan coba lagi.");
@@ -3451,7 +3462,7 @@ function SoalPage({ ujianList, onRefresh }) {
             setUploadStatus("❌ Tidak ada soal yang terbaca. Pastikan memakai template (tabel) dan kolom Kunci Jawaban diisi A/B/C/D.");
           } else {
             setPreviewSoal(parsed);
-            setUploadStatus(`✅ Berhasil membaca ${parsed.length} soal.${parsed.dilewati ? ` (${parsed.dilewati} baris dilewati: kunci jawaban/opsi tidak lengkap)` : ""} Cek preview lalu klik Import.`);
+            setUploadStatus(pesanBaca(parsed));
           }
         };
         const buf = e.target.result;
@@ -3547,7 +3558,7 @@ function SoalPage({ ujianList, onRefresh }) {
     }
 
     // Peta kolom
-    let col = { soal: 0, a: 1, b: 2, c: 3, d: 4, kunci: 5, bobot: -1 }; // format lama (tanpa bobot)
+    let col = { soal: 0, a: 1, b: 2, c: 3, d: 4, kunci: 5, bobot: -1, no: -1 }; // format lama (tanpa bobot)
     let mulai = 1;
     if (hdrIdx >= 0) {
       const h = (rows[hdrIdx] || []).map(norm);
@@ -3560,8 +3571,9 @@ function SoalPage({ ujianList, onRefresh }) {
         d:     cari(c => c === "d" || c === "opsi d" || c === "pilihan d"),
         kunci: cari(c => c.includes("kunci") || c === "jawaban"),
         bobot: cari(c => c.includes("bobot")),      // opsional
+        no:    cari(c => c === "no" || c === "no." || c === "nomor"),   // opsional (hanya untuk laporan)
       };
-      const { bobot: _b, ...wajib } = peta;
+      const { bobot: _b, no: _n, ...wajib } = peta;
       if (Object.values(wajib).every(v => v >= 0)) col = peta;
       mulai = hdrIdx + 1;
     }
@@ -3573,36 +3585,50 @@ function SoalPage({ ujianList, onRefresh }) {
       const opsi = [get("a"), get("b"), get("c"), get("d")];
       const pk = parseKunci(get("kunci"));             // "AB" = jawaban ganda
 
-      // Baris kosong (template belum diisi) → lewati tanpa peringatan
-      if (!pertanyaan && opsi.every(o => !o)) continue;
+      const kunciMentah = get("kunci");
+      // Baris benar-benar kosong (template belum diisi) → lewati tanpa peringatan
+      if (!pertanyaan && opsi.every(o => !o) && !kunciMentah) continue;
+      const noFile = (col.no >= 0 && String(row[col.no] ?? "").trim()) || String(i - mulai + 1);
 
       // Soal ISIAN: kolom A-D kosong, jawaban diketik di kolom Kunci Jawaban (pisahkan beberapa jawaban dengan |)
-      const kunciMentah = get("kunci");
       if (pertanyaan && opsi.every(o => !o) && kunciMentah) {
         hasil.push({
           id: Date.now() + i, pertanyaan, opsi: [], jawaban: 0, kunci_ganda: null,
           tipe: "isian", kunci_isian: kunciMentah, ...(row.gambar ? { gambar_data: row.gambar } : {}),
           bobot: parseBobot(col.bobot >= 0 ? row[col.bobot] : null) ?? 1,
+          no_file: noFile,
         });
         continue;
       }
 
-      const jawaban = pk.idx.length ? pk.idx[0] : -1;
+      // Semua baris tetap DIMASUKKAN. Yang bermasalah diberi catatan agar bisa diedit guru.
+      const catatan = [];
+      let jawaban = pk.idx.length ? pk.idx[0] : -1;
       // Buang opsi kosong di belakang: C & D kosong → soal Benar/Salah (hanya A dan B)
       while (opsi.length > 2 && !opsi[opsi.length - 1]) opsi.pop();
       const jumlahOpsi = opsi.filter(Boolean).length;
-      if (!pertanyaan || jumlahOpsi < 2 || pk.idx.length === 0 || pk.idx.some(k => !opsi[k])) {
-        hasil.dilewati++;
-        continue;
+      let teks = pertanyaan;
+      if (!teks) { teks = "(Teks soal kosong — isi lewat Edit)"; catatan.push("teks soal kosong"); }
+      if (jumlahOpsi < 2) catatan.push(`opsi kurang lengkap (hanya ${jumlahOpsi} yang terisi)`);
+      if (pk.idx.length === 0) {
+        catatan.push(kunciMentah ? `kunci "${kunciMentah}" tidak dikenali, sementara dipasang A` : "kunci jawaban kosong, sementara dipasang A");
+        jawaban = 0;
+      } else if (pk.idx.some(k => !opsi[k])) {
+        catatan.push("kunci menunjuk ke opsi yang kosong");
       }
+      // Pastikan kunci tidak keluar dari daftar opsi
+      const kunciMax = Math.max(0, jawaban, ...pk.idx);
+      while (opsi.length <= kunciMax) opsi.push("");
       hasil.push({
         id: Date.now() + i,
-        pertanyaan,
-        opsi: opsi.map(o => o || "-"),   // opsi kosong di tengah (jarang) diberi "-"
+        pertanyaan: catatan.length ? "[CEK] " + teks : teks,
+        opsi: opsi.map(o => o || "-"),   // opsi kosong diberi "-"
         jawaban,
         kunci_ganda: pk.idx.length > 1 ? pk.huruf : null,
         ...(row.gambar ? { gambar_data: row.gambar } : {}),
         bobot: parseBobot(col.bobot >= 0 ? row[col.bobot] : null) ?? 1,   // koma -> titik, kosong = 1
+        ...(catatan.length ? { perlu_cek: catatan.join("; ") } : {}),
+        no_file: noFile,
       });
     }
     return hasil;
@@ -3639,8 +3665,19 @@ function SoalPage({ ujianList, onRefresh }) {
           if (pk.idx.length) { jawaban = pk.idx[0]; kunciGanda = pk.idx.length > 1 ? pk.huruf : null; }
         }
       }
-      if (pertanyaan && opsi.length >= 2 && jawaban < opsi.length) {
-        hasil.push({ id: Date.now() + hasil.length, pertanyaan, opsi: opsi.slice(0,4), jawaban, kunci_ganda: kunciGanda, bobot });
+      if (pertanyaan && opsi.length >= 1) {
+        const catatan = [];
+        if (opsi.length < 2) { catatan.push("opsi kurang lengkap"); opsi.push("-"); }
+        if (!sudahJawaban) catatan.push("baris \"Jawaban:\" tidak ditemukan, sementara dipasang A");
+        else if (jawaban >= opsi.length) { catatan.push("kunci menunjuk ke opsi yang tidak ada, sementara dipasang A"); jawaban = 0; kunciGanda = null; }
+        const noAsli = (lines[0].match(/^(\d+)/) || [])[1] || String(hasil.length + 1);
+        hasil.push({
+          id: Date.now() + hasil.length,
+          pertanyaan: catatan.length ? "[CEK] " + pertanyaan : pertanyaan,
+          opsi: opsi.slice(0,4), jawaban, kunci_ganda: kunciGanda, bobot,
+          ...(catatan.length ? { perlu_cek: catatan.join("; ") } : {}),
+          no_file: noAsli,
+        });
       }
     }
     return hasil;
@@ -3697,7 +3734,8 @@ function SoalPage({ ujianList, onRefresh }) {
       await onRefresh();
       setPreviewSoal([]);
       const nGambar = previewSoal.filter(x => x.gambar_data).length;
-      setUploadStatus(`🎉 ${berhasil} soal berhasil diimport!` + (nGambar ? (gambarGagal ? ` ⚠️ ${nGambar} soal bergambar, tetapi gambar GAGAL diupload.` : ` 🖼️ ${nGambar} soal bergambar tersimpan.`) : ""));
+      const daftarCek = ringkasCek(previewSoal);
+      setUploadStatus(`🎉 ${berhasil} soal berhasil diimport!` + (daftarCek ? `\n⚠️ Soal berikut perlu kamu edit (cari soal berawalan [CEK], hapus tulisan [CEK] setelah diperbaiki):\n${daftarCek}\n` : "") + (nGambar ? (gambarGagal ? ` ⚠️ ${nGambar} soal bergambar, tetapi gambar GAGAL diupload.` : ` 🖼️ ${nGambar} soal bergambar tersimpan.`) : ""));
       if (!bobotTersimpan) notify(pesanKolomBobot());
       if (gambarGagal) notify(`Soal tersimpan, tetapi GAMBAR GAGAL diupload: ${gambarPesan}\n\nJalankan di Supabase > SQL Editor:\n\n${SQL_BUCKET_GAMBAR}\n\nLalu hapus soal ini dan upload ulang file Word-nya (atau tambahkan gambar lewat Input Manual > Edit soal).`);
     } catch(e) {
@@ -4043,7 +4081,7 @@ function SoalPage({ ujianList, onRefresh }) {
                 </label>
               </div>
               {uploadStatus && (
-                <div style={{marginTop:"12px", padding:"12px 16px", borderRadius:"var(--radius2)", background: uploadStatus.startsWith("✅")||uploadStatus.startsWith("🎉") ? "var(--green3)" : uploadStatus.startsWith("⏳") ? "var(--yellow3)" : "var(--red3)", fontSize:"14px", fontWeight:"500"}}>
+                <div style={{marginTop:"12px", padding:"12px 16px", borderRadius:"var(--radius2)", background: uploadStatus.startsWith("✅")||uploadStatus.startsWith("🎉") ? "var(--green3)" : uploadStatus.startsWith("⏳") ? "var(--yellow3)" : "var(--red3)", fontSize:"14px", fontWeight:"500", whiteSpace:"pre-wrap"}}>
                   {uploadStatus}
                 </div>
               )}
@@ -4060,6 +4098,7 @@ function SoalPage({ ujianList, onRefresh }) {
                         {s.opsi.map((o,j) => <span key={j} style={{padding:"2px 8px", borderRadius:"99px", background: kunciIdx(s).includes(j)?"var(--green3)":"var(--light)", color: kunciIdx(s).includes(j)?"var(--green2)":"var(--gray)", fontSize:"12px"}}>{HURUF[j]}. {o}</span>)}
                         {soalGanda(s) && <span style={{padding:"2px 8px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontSize:"12px", fontWeight:700}}>☑️ Pilihan Ganda Kompleks: {kunciHuruf(s)}</span>}
                         <span style={{padding:"2px 8px", borderRadius:"99px", background:"var(--yellow3)", color:"#92400e", fontSize:"12px", fontWeight:700}}>⚖️ Bobot {s.bobot ?? 1}</span>
+                        {s.perlu_cek && <span style={{padding:"2px 8px", borderRadius:"99px", background:"var(--red3)", color:"var(--red2)", fontSize:"12px", fontWeight:700}}>⚠️ Perlu dicek: {s.perlu_cek}</span>}
                       </div>
                     </div>
                   ))}
@@ -4114,7 +4153,7 @@ function SoalPage({ ujianList, onRefresh }) {
                 </label>
               </div>
               {uploadStatus && (
-                <div style={{marginTop:"12px", padding:"12px 16px", borderRadius:"var(--radius2)", background: uploadStatus.startsWith("✅")||uploadStatus.startsWith("🎉") ? "var(--green3)" : uploadStatus.startsWith("⏳") ? "var(--yellow3)" : "var(--red3)", fontSize:"14px", fontWeight:"500"}}>
+                <div style={{marginTop:"12px", padding:"12px 16px", borderRadius:"var(--radius2)", background: uploadStatus.startsWith("✅")||uploadStatus.startsWith("🎉") ? "var(--green3)" : uploadStatus.startsWith("⏳") ? "var(--yellow3)" : "var(--red3)", fontSize:"14px", fontWeight:"500", whiteSpace:"pre-wrap"}}>
                   {uploadStatus}
                 </div>
               )}
@@ -4131,6 +4170,7 @@ function SoalPage({ ujianList, onRefresh }) {
                         {s.opsi.map((o,j) => <span key={j} style={{padding:"2px 8px", borderRadius:"99px", background: kunciIdx(s).includes(j)?"var(--green3)":"var(--light)", color: kunciIdx(s).includes(j)?"var(--green2)":"var(--gray)", fontSize:"12px"}}>{HURUF[j]}. {o}</span>)}
                         {soalGanda(s) && <span style={{padding:"2px 8px", borderRadius:"99px", background:"var(--blue3)", color:"var(--blue2)", fontSize:"12px", fontWeight:700}}>☑️ Pilihan Ganda Kompleks: {kunciHuruf(s)}</span>}
                         <span style={{padding:"2px 8px", borderRadius:"99px", background:"var(--yellow3)", color:"#92400e", fontSize:"12px", fontWeight:700}}>⚖️ Bobot {s.bobot ?? 1}</span>
+                        {s.perlu_cek && <span style={{padding:"2px 8px", borderRadius:"99px", background:"var(--red3)", color:"var(--red2)", fontSize:"12px", fontWeight:700}}>⚠️ Perlu dicek: {s.perlu_cek}</span>}
                       </div>
                     </div>
                   ))}
@@ -4363,51 +4403,95 @@ function SoalPage({ ujianList, onRefresh }) {
 }
 
 // ---- Monitor Ujian & Buka Kunci ----
+const SQL_MONITOR_HARIAN = `alter table hasil add column if not exists created_at timestamptz default now();
+alter table peserta_aktif add column if not exists nilai_sementara numeric, add column if not exists benar_sementara int;
+notify pgrst, 'reload schema';`;
+
+// Tanggal lokal (zona waktu perangkat admin) format yyyy-mm-dd
+const hariIniStr = () => { const d = new Date(); return `${d.getFullYear()}-${_pad(d.getMonth() + 1)}-${_pad(d.getDate())}`; };
+
 function MonitorPage({ ujianList }) {
+  const [tanggal, setTanggal] = useState(hariIniStr);       // data yang sedang dilihat
+  const [ikutHariIni, setIkutHariIni] = useState(true);     // true = otomatis pindah ke hari baru tiap 00:00
   const [hasilLive, setHasilLive] = useState([]);
-  const [pesertaLive, setPesertaLive] = useState([]); // peserta sedang ujian
+  const [pesertaSemua, setPesertaSemua] = useState([]);     // semua peserta yang mulai ujian pada tanggal terpilih
   const [loading, setLoading] = useState(false);
   const [lastRefresh, setLastRefresh] = useState(new Date());
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [filterUjian, setFilterUjian] = useState("all"); // filter ujian untuk live
+  const [butuhKolom, setButuhKolom] = useState(false);   // kolom created_at belum ada di tabel hasil
+  const [modalSubmit, setModalSubmit] = useState(null);  // { p, nilai }
+  const [submitBusy, setSubmitBusy] = useState(false);
   const [unlockedSiswa, setUnlockedSiswa] = useState(() => {
     try { return JSON.parse(localStorage.getItem("unlocked_siswa") || "[]"); } catch { return []; }
   });
 
+  const tanggalRef = useRef(tanggal);
+  tanggalRef.current = tanggal;
+  const sibukRef = useRef(false);
   const hasilTerakhirRef = useRef(0);
+
   const loadData = useCallback(async (paksa = false) => {
     // Jangan menumpuk permintaan bila pemuatan sebelumnya belum selesai
-    if (loadData._sibuk) return;
-    loadData._sibuk = true;
+    if (sibukRef.current) return;
+    sibukRef.current = true;
+    const tgl = tanggalRef.current;
     if (paksa === true) setLoading(true);
     try {
       if (!useDemo) {
+        const [y, m, d] = tgl.split("-").map(Number);
+        const awal = new Date(y, m - 1, d).toISOString();        // 00:00 tanggal terpilih
+        const akhir = new Date(y, m - 1, d + 1).toISOString();   // 00:00 hari berikutnya
         // Hasil submit (tabel besar): cukup disegarkan tiap 60 detik, atau saat tombol Refresh ditekan
         if (paksa === true || Date.now() - hasilTerakhirRef.current > 60000) {
-          // Ambil kolom yang dipakai Monitor saja (jauh lebih ringan); bila ada kolom yang belum ada di DB, ambil semua
-          let dataHasil;
-          try { dataHasil = await supabaseSemua("hasil?select=id,nama_siswa,kelas,mapel,nilai,pelanggaran,mencurigakan,ujian_id&order=id.desc"); }
-          catch { dataHasil = await supabaseSemua("hasil?order=id.desc"); }
-          setHasilLive(dataHasil);
-          hasilTerakhirRef.current = Date.now();
+          try {
+            const dataHasil = await supabaseSemua(`hasil?select=id,nama_siswa,kelas,mapel,nilai,pelanggaran,mencurigakan,ujian_id,created_at&created_at=gte.${awal}&created_at=lt.${akhir}&order=id.desc`);
+            if (tanggalRef.current === tgl) { setHasilLive(dataHasil); setButuhKolom(false); }
+            hasilTerakhirRef.current = Date.now();
+          } catch {
+            // Gagal: apakah karena kolom created_at belum ada, atau hanya jaringan?
+            try { await supabase("hasil?select=id&limit=1"); if (tanggalRef.current === tgl) { setHasilLive([]); setButuhKolom(true); } } catch {}
+          }
         }
-        // Peserta aktif: heartbeat dikirim tiap ~30 detik, jadi anggap putus bila > 200 detik
-        const cutoff = new Date(Date.now() - 200 * 1000).toISOString();
+        // Semua peserta yang mulai ujian pada tanggal terpilih (aktif, terputus, maupun selesai)
         const dataPeserta = await supabaseSemua(
-          `peserta_aktif?status=eq.aktif&last_heartbeat=gte.${cutoff}&order=started_at.desc`
+          `peserta_aktif?started_at=gte.${awal}&started_at=lt.${akhir}&order=started_at.desc`
         );
-        setPesertaLive(dataPeserta);
+        if (tanggalRef.current === tgl) setPesertaSemua(dataPeserta);
       } else {
         setHasilLive([...DEMO_HASIL]);
-        setPesertaLive([]);
+        setPesertaSemua([]);
       }
       setLastRefresh(new Date());
     } catch(e) { console.error(e); }
-    loadData._sibuk = false;
+    sibukRef.current = false;
     setLoading(false);
   }, []);
 
-  useEffect(() => { loadData(true); }, [loadData]);
+  // Muat ulang saat tanggal berganti (manual lewat kalender, atau otomatis lewat 00:00)
+  useEffect(() => {
+    hasilTerakhirRef.current = 0;
+    sibukRef.current = false;
+    setHasilLive([]);
+    setPesertaSemua([]);
+    loadData(true);
+  }, [tanggal, loadData]);
+
+  // Pindah otomatis ke data hari baru saat jam 00:00 (hanya bila admin sedang melihat "hari ini")
+  useEffect(() => {
+    if (!ikutHariIni) return;
+    const t = setInterval(() => {
+      const h = hariIniStr();
+      if (tanggalRef.current !== h) setTanggal(h);
+    }, 15000);
+    return () => clearInterval(t);
+  }, [ikutHariIni]);
+
+  const gantiTanggal = (v) => {
+    if (!v) return;
+    setTanggal(v);
+    setIkutHariIni(v === hariIniStr());
+  };
 
   // Auto-refresh tiap 15 detik (3 detik terlalu berat bila ratusan siswa sedang ujian)
   useEffect(() => {
@@ -4429,16 +4513,30 @@ function MonitorPage({ ujianList }) {
 
   // Hitung status koneksi peserta berdasarkan last_heartbeat
   const getKoneksiStatus = (lastHeartbeat) => {
-    const diff = (Date.now() - new Date(lastHeartbeat).getTime()) / 1000; // detik
+    const diff = (Date.now() - new Date(lastHeartbeat || 0).getTime()) / 1000; // detik
     if (diff < 75) return { label: "Online", color: "var(--green2)", bg: "var(--green3)", icon: "🟢" };
     if (diff < 150) return { label: "Lag", color: "#b45309", bg: "var(--yellow3)", icon: "🟡" };
     return { label: "Putus", color: "var(--red2)", bg: "var(--red3)", icon: "🔴" };
   };
 
+  // Peserta yang benar-benar sedang online (heartbeat < 200 detik)
+  const pesertaLive = pesertaSemua.filter(p =>
+    p.status === "aktif" && (Date.now() - new Date(p.last_heartbeat || p.started_at).getTime()) < 200000
+  );
   // Filter peserta live by ujian
   const pesertaFiltered = filterUjian === "all"
     ? pesertaLive
     : pesertaLive.filter(p => String(p.ujian_id) === String(filterUjian));
+
+  // Peserta yang sudah mulai tetapi hasilnya BELUM masuk ke server (HP/jaringan bermasalah)
+  const kunciHasil = new Set(hasilLive.map(h => `${h.ujian_id}|${h.nama_siswa}|${h.kelas}`));
+  const kunciTampil = new Set();
+  const belumSubmit = pesertaSemua.filter(p => {
+    const k = `${p.ujian_id}|${p.nama_siswa}|${p.kelas}`;
+    if (kunciHasil.has(k) || kunciTampil.has(k)) return false;
+    kunciTampil.add(k);
+    return filterUjian === "all" || String(p.ujian_id) === String(filterUjian);
+  });
 
   // Statistik hasil submit
   const totalSiswa = hasilLive.length;
@@ -4450,18 +4548,80 @@ function MonitorPage({ ujianList }) {
   const totalAktif = pesertaLive.length;
   const pelanggaranAktif = pesertaLive.filter(p => (p.pelanggaran||0) > 0).length;
 
+  // Admin submit untuk siswa yang belum submit
+  const kirimSubmitPaksa = async () => {
+    if (!modalSubmit || submitBusy) return;
+    const { p } = modalSubmit;
+    const nilai = Number(String(modalSubmit.nilai).replace(",", "."));
+    if (!isFinite(nilai) || nilai < 0 || nilai > 100 || String(modalSubmit.nilai).trim() === "") return notify("Isi nilai antara 0 – 100.");
+    setSubmitBusy(true);
+    try {
+      const total = Number(p.total_soal) || 0;
+      const benar = p.benar_sementara != null && Number(p.nilai_sementara) === nilai ? Number(p.benar_sementara) : Math.round((nilai / 100) * total);
+      const pel = Number(p.pelanggaran) || 0;
+      const sudahAda = await kirimHasil.sudahAdaDiServer({ ujian_id: p.ujian_id, nama_siswa: p.nama_siswa, kelas: p.kelas });
+      if (!sudahAda) {
+        let payload = {
+          nama_siswa: p.nama_siswa, kelas: p.kelas, mapel: p.mapel,
+          benar, total, nilai, ujian_id: p.ujian_id,
+          pelanggaran: pel, mencurigakan: pel >= 1,
+        };
+        for (let t = 0; t < 3; t++) {
+          try { await supabase("hasil", { method: "POST", body: JSON.stringify(payload), prefer: "return=minimal" }); break; }
+          catch (e) {
+            if (e.status === 409) break;
+            const kolom = ["mencurigakan", "pelanggaran"].find(k => new RegExp("\\b" + k + "\\b", "i").test(String(e.message || "")) && k in payload);
+            if (e.status >= 400 && e.status < 500 && kolom) { delete payload[kolom]; continue; }
+            throw e;
+          }
+        }
+      }
+      await supabase(`peserta_aktif?id=eq.${p.id}`, {
+        method: "PATCH", body: JSON.stringify({ status: "selesai" }), prefer: "return=minimal",
+      }).catch(() => {});
+      notify(sudahAda
+        ? `ℹ️ Hasil ${p.nama_siswa} ternyata sudah masuk ke server.`
+        : `✅ Hasil ${p.nama_siswa} (${p.kelas}) berhasil disubmit oleh admin. Nilai: ${nilai}`);
+      setModalSubmit(null);
+      await loadData(true);
+    } catch (e) {
+      notify("Gagal submit: " + (e && e.message ? e.message : e));
+    }
+    setSubmitBusy(false);
+  };
+
   return (
     <>
       <div className="page-header">
         <h1>🖥️ Monitor Ujian Live</h1>
-        <p>Pantau aktivitas siswa secara real-time (update tiap 3 detik)</p>
+        <p>Pantau aktivitas siswa secara real-time (update tiap 15 detik). Data live otomatis diganti baru setiap pukul 00:00.</p>
       </div>
+
+      {/* Pilih tanggal: data hari lama tetap bisa dilihat */}
+      <div style={{display:"flex", gap:"12px", alignItems:"center", flexWrap:"wrap", background:"white", border:"1px solid var(--border)", borderRadius:"var(--radius)", padding:"12px 16px", marginBottom:"16px"}}>
+        <label style={{fontWeight:700, fontSize:"13px"}}>📅 Tanggal</label>
+        <input type="date" value={tanggal} max={hariIniStr()} onChange={e => gantiTanggal(e.target.value)}
+          style={{padding:"6px 10px", border:"1.5px solid var(--border)", borderRadius:"var(--radius2)", fontSize:"13px"}} />
+        {!ikutHariIni && <button className="btn btn-blue" style={{fontSize:"12px", padding:"6px 12px"}} onClick={() => gantiTanggal(hariIniStr())}>↩ Kembali ke hari ini</button>}
+        <span style={{fontSize:"12px", color:"var(--gray)"}}>
+          {ikutHariIni ? "Menampilkan data hari ini — otomatis berganti ke data baru pukul 00:00." : "Menampilkan data arsip tanggal " + new Date(tanggal + "T00:00:00").toLocaleDateString("id-ID", {weekday:"long", day:"numeric", month:"long", year:"numeric"}) + "."}
+        </span>
+      </div>
+
+      {butuhKolom && (
+        <div style={{background:"var(--yellow3)", border:"1px solid var(--yellow)", borderRadius:"var(--radius)", padding:"14px 18px", marginBottom:"16px"}}>
+          <div style={{fontWeight:700, color:"#b45309", marginBottom:6}}>⚠️ Pemisahan data per tanggal belum aktif</div>
+          <div style={{fontSize:"12px", color:"#b45309", marginBottom:8}}>Jalankan SQL ini sekali di Supabase &gt; SQL Editor, lalu klik Refresh:</div>
+          <pre style={{margin:0, padding:"10px", background:"#fff", borderRadius:"8px", fontSize:"12px", overflowX:"auto", whiteSpace:"pre"}}>{SQL_MONITOR_HARIAN}</pre>
+        </div>
+      )}
 
       {/* Status bar */}
       <div style={{display:"flex", gap:"12px", marginBottom:"20px", flexWrap:"wrap"}}>
         {[
           { icon:"🟢", label:"Sedang Ujian", val:totalAktif, bg:"var(--green3)", color:"var(--green2)" },
           { icon:"✅", label:"Sudah Submit", val:sudahSelesai, bg:"var(--blue3)", color:"var(--blue2)" },
+          { icon:"📵", label:"Belum Submit", val:belumSubmit.length, bg:"#ffedd5", color:"#c2410c" },
           { icon:"🚨", label:"Mencurigakan", val:curiga, bg:"var(--red3)", color:"var(--red2)" },
           { icon:"⭐", label:"Rata-rata Nilai", val:rataRata, bg:"var(--yellow3)", color:"#b45309" },
         ].map((s,i) => (
@@ -4633,15 +4793,88 @@ function MonitorPage({ ujianList }) {
         )}
       </div>
 
+      {/* ═════════ BELUM SUBMIT (admin bisa submit paksa) ═════════ */}
+      <div className="card">
+        <div className="card-header"><h2>📵 Belum Submit ({belumSubmit.length})</h2></div>
+        <div style={{background:"var(--blue3)", borderRadius:"var(--radius2)", padding:"10px 14px", marginBottom:"12px", fontSize:"12px", color:"var(--navy3)"}}>
+          Siswa yang sudah mulai ujian tetapi hasilnya belum masuk (HP mati, jaringan putus, dll). Klik <strong>Submit Paksa</strong> untuk mengirimkan hasilnya atas nama siswa. Nilai terisi otomatis dari jawaban terakhir yang sempat terkirim, dan bisa diubah.
+        </div>
+        {belumSubmit.length === 0 ? (
+          <div className="empty-state"><div className="icon">🎉</div><p>Tidak ada siswa yang tertinggal. Semua yang mulai ujian sudah submit.</p></div>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>#</th><th>Nama</th><th>Kelas</th><th>Mapel</th><th>Progress</th><th>Koneksi</th><th>Nilai Sementara</th><th>Aksi</th></tr></thead>
+              <tbody>
+                {belumSubmit.map((p, i) => {
+                  const k = getKoneksiStatus(p.last_heartbeat || p.started_at);
+                  const online = p.status === "aktif" && k.label !== "Putus";
+                  return (
+                    <tr key={p.id}>
+                      <td style={{color:"var(--gray)", fontSize:"12px"}}>{i+1}</td>
+                      <td><strong>{p.nama_siswa}</strong></td>
+                      <td>{p.kelas}</td>
+                      <td>{p.mapel || "-"}</td>
+                      <td style={{fontFamily:"var(--mono)", fontSize:"12px"}}>{p.progress_jawaban || 0}/{p.total_soal || 0}</td>
+                      <td>
+                        <span style={{fontSize:"11px", fontWeight:700, color: online ? k.color : "var(--red2)", background: online ? k.bg : "var(--red3)", padding:"3px 8px", borderRadius:"99px"}}>
+                          {online ? `${k.icon} ${k.label}` : "🔴 Terputus"}
+                        </span>
+                        <div style={{fontSize:"10px", color:"var(--gray)", marginTop:3}}>
+                          terakhir {new Date(p.last_heartbeat || p.started_at).toLocaleTimeString("id-ID", {hour:"2-digit", minute:"2-digit"})}
+                        </div>
+                      </td>
+                      <td style={{fontFamily:"var(--mono)", fontWeight:700}}>{p.nilai_sementara != null ? Math.round(Number(p.nilai_sementara) * 100) / 100 : "—"}</td>
+                      <td>
+                        <button className="btn btn-green" style={{fontSize:"12px", padding:"5px 12px"}}
+                          onClick={() => setModalSubmit({ p, nilai: p.nilai_sementara != null ? String(Math.round(Number(p.nilai_sementara) * 100) / 100) : "" })}>
+                          ✅ Submit Paksa
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {modalSubmit && (
+        <div style={{position:"fixed", inset:0, background:"rgba(15,23,42,0.55)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:9999, padding:16}}
+             onClick={() => !submitBusy && setModalSubmit(null)}>
+          <div style={{background:"#fff", borderRadius:16, padding:24, width:"100%", maxWidth:400, boxShadow:"0 20px 60px rgba(0,0,0,0.3)"}} onClick={e => e.stopPropagation()}>
+            <h3 style={{margin:"0 0 6px", fontSize:18}}>Submit paksa hasil siswa</h3>
+            <div style={{fontSize:13, color:"var(--gray)", marginBottom:14}}>
+              <strong>{modalSubmit.p.nama_siswa}</strong> ({modalSubmit.p.kelas}) — {modalSubmit.p.mapel || "-"}<br />
+              Terjawab {modalSubmit.p.progress_jawaban || 0} dari {modalSubmit.p.total_soal || 0} soal.
+            </div>
+            <label style={{fontSize:13, fontWeight:700}}>Nilai (0 – 100)</label>
+            <input autoFocus value={modalSubmit.nilai} onChange={e => setModalSubmit(m => ({ ...m, nilai: e.target.value }))}
+              inputMode="decimal" placeholder={modalSubmit.p.nilai_sementara != null ? "" : "Mis. 75"}
+              style={{width:"100%", padding:"10px 12px", border:"1.5px solid var(--border)", borderRadius:10, fontSize:16, margin:"6px 0 8px", boxSizing:"border-box"}} />
+            <div style={{fontSize:11, color:"var(--gray)", marginBottom:16}}>
+              {modalSubmit.p.nilai_sementara != null
+                ? "Nilai terisi dari jawaban terakhir siswa yang sempat terkirim ke server. Boleh diubah."
+                : "Nilai sementara belum tersedia untuk siswa ini, isi nilai secara manual (atau 0 bila memang belum menjawab)."}
+            </div>
+            <div style={{display:"flex", gap:8, justifyContent:"flex-end"}}>
+              <button className="btn btn-ghost" onClick={() => setModalSubmit(null)} disabled={submitBusy}>Batal</button>
+              <button className="btn btn-green" onClick={kirimSubmitPaksa} disabled={submitBusy}>{submitBusy ? "Mengirim..." : "✅ Submit Sekarang"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ═════════ TABEL HASIL SUBMIT ═════════ */}
       <div className="card">
         <div className="card-header">
-          <h2>📊 Rekap Siswa Sudah Submit ({totalSiswa})</h2>
+          <h2>📊 Rekap Siswa Sudah Submit ({totalSiswa}){ikutHariIni ? " — Hari Ini" : " — " + new Date(tanggal + "T00:00:00").toLocaleDateString("id-ID", {day:"numeric", month:"short", year:"numeric"})}</h2>
         </div>
         {hasilLive.length === 0 ? (
           <div className="empty-state">
             <div className="icon">⏳</div>
-            <p>Belum ada siswa yang submit.</p>
+            <p>{ikutHariIni ? "Belum ada siswa yang submit hari ini." : "Tidak ada data submit pada tanggal ini."}</p>
           </div>
         ) : (
           <div className="table-wrap">
@@ -5471,6 +5704,7 @@ function StudentExam({ data, onFinish }) {
   // 3) Heartbeat tiap 5 detik — update progress, pelanggaran, last_heartbeat
   // Pakai ref untuk hindari re-create interval setiap kali jawaban/violation berubah
   const heartbeatStateRef = useRef({ jawaban, tabViolation, locked, submitting });
+  const nilaiSementaraOffRef = useRef(false); // true bila kolom nilai_sementara belum ada di DB
   useEffect(() => {
     heartbeatStateRef.current = { jawaban, tabViolation, locked, submitting };
   }, [jawaban, tabViolation, locked, submitting]);
@@ -5491,19 +5725,28 @@ function StudentExam({ data, onFinish }) {
       const to = setTimeout(() => ctrl.abort(), 15000);
       try {
         const progress = state.jawaban.filter(adaJawaban).length;
+        const badan = {
+          progress_jawaban: progress,
+          pelanggaran: state.tabViolation,
+          riwayat_pelanggaran: riwayatPelanggaranRef.current,
+          last_heartbeat: new Date().toISOString(),
+        };
+        // Nilai sementara (dari jawaban saat ini) dipakai admin bila harus submit paksa
+        if (!nilaiSementaraOffRef.current) {
+          try {
+            badan.nilai_sementara = hitungNilai(soal, state.jawaban);
+            badan.benar_sementara = soal.filter((s2, i) => jawabanBenar(s2, state.jawaban[i])).length;
+          } catch {}
+        }
         await supabase(`peserta_aktif?id=eq.${pesertaAktifIdRef.current}`, {
           method: "PATCH",
-          body: JSON.stringify({
-            progress_jawaban: progress,
-            pelanggaran: state.tabViolation,
-            riwayat_pelanggaran: riwayatPelanggaranRef.current,
-            last_heartbeat: new Date().toISOString(),
-          }),
+          body: JSON.stringify(badan),
           prefer: "return=minimal",
           signal: ctrl.signal,
         });
       } catch (e) {
         // Diam saja — jangan ganggu ujian siswa kalau heartbeat gagal
+        if (/nilai_sementara|benar_sementara/i.test(String(e && e.message))) nilaiSementaraOffRef.current = true; // kolom belum dibuat
         console.warn("Heartbeat gagal:", e.message);
       } finally {
         clearTimeout(to);
